@@ -14,7 +14,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,8 +44,10 @@ import androidx.compose.material.icons.automirrored.rounded.RotateLeft
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.Brush
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.Flip
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.outlined.Tune
@@ -90,11 +95,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -107,6 +114,7 @@ import com.oneui.gallery.data.MediaRepository
 import com.oneui.gallery.model.BuiltInFilters
 import com.oneui.gallery.model.CropAspect
 import com.oneui.gallery.model.DrawStroke
+import com.oneui.gallery.model.EditRecipe
 import com.oneui.gallery.model.MediaItem
 import com.oneui.gallery.model.OverlayTextItem
 import com.oneui.gallery.ui.theme.LocalOneUIColors
@@ -301,10 +309,13 @@ fun EditorScreen(
     val context = LocalContext.current
     val density = LocalDensity.current
     val colors = LocalOneUIColors.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
     var sourceBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
     var transformedBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
+    var isComparingOriginal by remember { mutableStateOf(false) }
+    var hasCopiedRecipe by remember { mutableStateOf(MediaRepository.copiedEditRecipe != null) }
 
     LaunchedEffect(item.uri) {
         val loaded = withContext(Dispatchers.IO) {
@@ -441,6 +452,41 @@ fun EditorScreen(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f)
             )
+            IconButton(
+                onClick = {
+                    MediaRepository.copiedEditRecipe = EditRecipe(
+                        filterId = selectedFilter.id,
+                        brightness = brightness,
+                        contrast = contrast,
+                        saturation = saturation,
+                        warmth = warmth,
+                        vignette = vignette
+                    )
+                    hasCopiedRecipe = true
+                    Toast.makeText(context, "Edições copiadas!", Toast.LENGTH_SHORT).show()
+                },
+                enabled = !isSaving
+            ) {
+                Icon(Icons.Outlined.ContentCopy, contentDescription = "Copiar edições", tint = Color(0xCCFFFFFF))
+            }
+            if (hasCopiedRecipe) {
+                IconButton(
+                    onClick = {
+                        val recipe = MediaRepository.copiedEditRecipe ?: return@IconButton
+                        selectedFilter = BuiltInFilters.presets.firstOrNull { it.id == recipe.filterId }
+                            ?: BuiltInFilters.presets.first()
+                        brightness = recipe.brightness
+                        contrast = recipe.contrast
+                        saturation = recipe.saturation
+                        warmth = recipe.warmth
+                        vignette = recipe.vignette
+                        Toast.makeText(context, "Edições coladas!", Toast.LENGTH_SHORT).show()
+                    },
+                    enabled = !isSaving
+                ) {
+                    Icon(Icons.Outlined.ContentPaste, contentDescription = "Colar edições", tint = colors.primaryBlue)
+                }
+            }
             IconButton(onClick = { resetAll() }, enabled = !isSaving) {
                 Icon(Icons.Rounded.Refresh, contentDescription = "Restaurar", tint = Color(0xCCFFFFFF))
             }
@@ -739,6 +785,15 @@ fun EditorScreen(
                                             }
                                         )
                                     }
+                                } else if (activeTab == EditorTab.FILTERS || activeTab == EditorTab.TONE) {
+                                    Modifier.pointerInput(activeTab) {
+                                        awaitEachGesture {
+                                            awaitFirstDown(requireUnconsumed = false)
+                                            isComparingOriginal = true
+                                            waitForUpOrCancellation()
+                                            isComparingOriginal = false
+                                        }
+                                    }
                                 } else Modifier
                             ),
                         contentAlignment = Alignment.Center
@@ -756,11 +811,11 @@ fun EditorScreen(
                                 srcOffset = IntOffset(sx, sy),
                                 srcSize = IntSize(cw, ch),
                                 dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                                colorFilter = ColorFilter.colorMatrix(liveColorMatrix)
+                                colorFilter = if (isComparingOriginal) null else ColorFilter.colorMatrix(liveColorMatrix)
                             )
                         }
 
-                        if (vignette > 0.01f) {
+                        if (!isComparingOriginal && vignette > 0.01f) {
                             Canvas(modifier = Modifier.fillMaxSize()) {
                                 drawRect(
                                     brush = Brush.radialGradient(
@@ -771,6 +826,24 @@ fun EditorScreen(
                                         center = center,
                                         radius = size.maxDimension * 0.68f
                                     )
+                                )
+                            }
+                        }
+
+                        if (isComparingOriginal) {
+                            Surface(
+                                color = Color(0xAA000000),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(top = 10.dp)
+                            ) {
+                                Text(
+                                    text = "Original",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                                 )
                             }
                         }
@@ -846,7 +919,13 @@ fun EditorScreen(
                                     )
                                     Slider(
                                         value = fineRotationDegrees,
-                                        onValueChange = { fineRotationDegrees = it },
+                                        onValueChange = { v ->
+                                            val snapped = if (abs(v) < 0.9f) 0f else v
+                                            if (snapped == 0f && fineRotationDegrees != 0f) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            fineRotationDegrees = snapped
+                                        },
                                         valueRange = -45f..45f,
                                         colors = SliderDefaults.colors(
                                             thumbColor = colors.primaryBlue,

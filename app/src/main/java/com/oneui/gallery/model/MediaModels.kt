@@ -28,7 +28,17 @@ data class AlbumItem(
     val name: String,
     val coverUri: Uri,
     val items: List<MediaItem>,
-    val videoCount: Int
+    val videoCount: Int,
+    val isPinned: Boolean = false
+)
+
+data class EditRecipe(
+    val filterId: String = "original",
+    val brightness: Float = 0f,
+    val contrast: Float = 1f,
+    val saturation: Float = 1f,
+    val warmth: Float = 0f,
+    val vignette: Float = 0f
 )
 
 data class StoryItem(

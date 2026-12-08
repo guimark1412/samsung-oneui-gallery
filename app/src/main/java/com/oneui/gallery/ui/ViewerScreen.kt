@@ -2,8 +2,10 @@ package com.oneui.gallery.ui
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.MediaPlayer
 import android.text.format.Formatter
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -59,19 +61,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.LocationOff
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material3.AlertDialog
@@ -79,9 +88,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -106,6 +119,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -117,6 +131,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -135,12 +151,15 @@ import com.oneui.gallery.ui.theme.LocalOneUIColors
 import com.oneui.gallery.ui.theme.OneUIShapeLarge
 import com.oneui.gallery.ui.theme.OneUIShapeMedium
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlin.math.sin
@@ -159,12 +178,15 @@ fun ViewerScreen(
     onTogglePrivate: (MediaItem) -> Unit = {},
     onEdit: (MediaItem) -> Unit,
     onShare: (MediaItem) -> Unit,
+    onShareClean: (MediaItem) -> Unit = {},
+    onMediaChanged: () -> Unit = {},
     onTrashOrRestore: (MediaItem) -> Unit,
     onPermanentDelete: (MediaItem) -> Unit
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val colors = LocalOneUIColors.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
     if (items.isEmpty()) {
@@ -181,11 +203,18 @@ fun ViewerScreen(
     var showPermanentDeleteDialog by remember { mutableStateOf(false) }
     var showMoveToTrashDialog by remember { mutableStateOf(false) }
     var activeZoomScale by remember { mutableFloatStateOf(1f) }
+    var currentZoomOffset by remember { mutableStateOf(Offset.Zero) }
     var isPinching by remember { mutableStateOf(false) }
+    var isSavingQuickCrop by remember { mutableStateOf(false) }
+    var isPlayingInlineVideo by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameInput by remember { mutableStateOf("") }
 
     LaunchedEffect(pagerState.currentPage) {
         activeZoomScale = 1f
+        currentZoomOffset = Offset.Zero
         isPinching = false
+        isPlayingInlineVideo = false
         runCatching {
             filmstripState.animateScrollToItem((pagerState.currentPage - 2).coerceAtLeast(0))
         }
@@ -406,6 +435,9 @@ fun ViewerScreen(
                 val currentIsInfoExpanded by rememberUpdatedState(isInfoExpanded)
                 val currentIsDismissing by rememberUpdatedState(isDismissing)
                 val currentIsDraggingToDismiss by rememberUpdatedState(isDraggingToDismiss)
+                var lastTapUpTimeMs by remember(media.id) { mutableStateOf(0L) }
+                var lastTapUpPos by remember(media.id) { mutableStateOf(Offset.Zero) }
+                var pendingSingleTapJob by remember(media.id) { mutableStateOf<Job?>(null) }
 
                 LaunchedEffect(isCurrentPage) {
                     if (!isCurrentPage) {
@@ -418,48 +450,9 @@ fun ViewerScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(media.id) {
-                            detectTapGestures(
-                                onTap = {
-                                    if (currentIsInfoExpanded) {
-                                        isInfoExpanded = false
-                                    } else if (!currentIsDraggingToDismiss && !currentIsDismissing) {
-                                        showControls = !showControls
-                                    }
-                                },
-                                onDoubleTap = { tapOffset ->
-                                    if (!currentIsInfoExpanded && !currentIsDraggingToDismiss && !currentIsDismissing) {
-                                        scope.launch {
-                                            val zoomSpring = spring<Float>(
-                                                dampingRatio = 0.80f,
-                                                stiffness = Spring.StiffnessMediumLow
-                                            )
-                                            if (scaleAnim.value > 1.1f) {
-                                                if (page == pagerState.currentPage) activeZoomScale = 1f
-                                                launch { scaleAnim.animateTo(1f, zoomSpring) }
-                                                launch { offsetXAnim.animateTo(0f, zoomSpring) }
-                                                launch { offsetYAnim.animateTo(0f, zoomSpring) }
-                                            } else {
-                                                val targetScale = 2.6f
-                                                val centerX = totalWidthPx / 2f
-                                                val centerY = totalHeightPx / 2f
-                                                val maxX = (totalWidthPx * (targetScale - 1f)) / 2f
-                                                val maxY = (totalHeightPx * (targetScale - 1f)) / 2f
-                                                val targetX = ((centerX - tapOffset.x) * (targetScale - 1f)).coerceIn(-maxX, maxX)
-                                                val targetY = ((centerY - tapOffset.y) * (targetScale - 1f)).coerceIn(-maxY, maxY)
-                                                if (page == pagerState.currentPage) activeZoomScale = targetScale
-                                                launch { scaleAnim.animateTo(targetScale, zoomSpring) }
-                                                launch { offsetXAnim.animateTo(targetX, zoomSpring) }
-                                                launch { offsetYAnim.animateTo(targetY, zoomSpring) }
-                                            }
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                        // Multi-touch pinch + iOS rubber-banded zoom/pan + vertical swipe-up (Info) & drag-down (Dismiss)
-                        // PointerEventPass.Initial guarantees HorizontalPager never steals 2-finger pinch!
-                        .pointerInput(media.id, totalWidthPx, totalHeightPx) {
+                        // Multi-touch pinch + unified double-tap & one-hand zoom + iOS rubber-banded zoom/pan + vertical swipe-up (Info) & drag-down (Dismiss)
+                        // PointerEventPass.Initial guarantees HorizontalPager never steals 2-finger pinch or one-hand zoom!
+                        .pointerInput(media.id, totalWidthPx, totalHeightPx, isPlayingInlineVideo) {
                             fun iosSoftBound(value: Float, maxLimit: Float, dimension: Float): Float {
                                 val a = abs(value)
                                 if (a <= maxLimit) return value
@@ -478,12 +471,29 @@ fun ViewerScreen(
                                 return sign(boundedValue) * (maxLimit + excess)
                             }
 
+                            val maxTapDistPx = with(density) { 42.dp.toPx() }
+
                             awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                val downTime = System.currentTimeMillis()
+                                val downPos = firstDown.position
+                                val inlineVideoBlocking = media.isVideo && isCurrentPage && isPlayingInlineVideo
+                                val isSecondTapOfPair = !currentIsInfoExpanded &&
+                                    !currentIsDismissing &&
+                                    !inlineVideoBlocking &&
+                                    (downTime - lastTapUpTimeMs) < 300L &&
+                                    hypot(downPos.x - lastTapUpPos.x, downPos.y - lastTapUpPos.y) < maxTapDistPx
+
+                                if (isSecondTapOfPair) {
+                                    pendingSingleTapJob?.cancel()
+                                    lastTapUpTimeMs = 0L
+                                }
+
                                 var curScale = scaleAnim.value
-                                var rawScale = curScale
+                                val oneHandStartScale = curScale
                                 var curX = offsetXAnim.value
                                 var curY = offsetYAnim.value
+                                var rawScale = curScale
                                 var rawPanX = curX
                                 var rawPanY = curY
                                 var totalDx = 0f
@@ -493,14 +503,23 @@ fun ViewerScreen(
                                 var zoomedPanEngaged = false
                                 var verticalHandled = false
                                 var draggingDownThisGesture = false
+                                var dismissHapticFired = false
                                 var didPinchInThisGesture = false
+                                var oneHandZoomEngaged = false
+                                var maxMovedFromDown = 0f
 
                                 try {
                                     do {
                                         val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                                         val pressedCount = event.changes.count { it.pressed }
+                                        if (pressedCount == 1) {
+                                            event.changes.firstOrNull { it.pressed }?.let { ch ->
+                                                val dist = hypot(ch.position.x - downPos.x, ch.position.y - downPos.y)
+                                                if (dist > maxMovedFromDown) maxMovedFromDown = dist
+                                            }
+                                        }
 
-                                        if (pressedCount >= 2 && !currentIsInfoExpanded && !currentIsDismissing) {
+                                        if (pressedCount >= 2 && !currentIsInfoExpanded && !currentIsDismissing && !inlineVideoBlocking) {
                                             isPinching = true
                                             didPinchInThisGesture = true
                                             if (draggingDownThisGesture) {
@@ -550,6 +569,7 @@ fun ViewerScreen(
                                                 rawPanY = invertIosSoftBound(curY, maxY, dimY)
                                                 if (page == pagerState.currentPage) {
                                                     activeZoomScale = curScale
+                                                    currentZoomOffset = Offset(curX, curY)
                                                 }
                                                 scope.launch {
                                                     scaleAnim.snapTo(curScale)
@@ -558,7 +578,37 @@ fun ViewerScreen(
                                                 }
                                             }
                                             event.changes.forEach { it.consume() }
-                                        } else if (pressedCount == 1 && (curScale > 1.03f || didPinchInThisGesture)) {
+                                        } else if (pressedCount == 1 && isSecondTapOfPair && !didPinchInThisGesture) {
+                                            val curPos = event.changes.firstOrNull { it.pressed }?.position ?: downPos
+                                            val dyFromDown = curPos.y - downPos.y
+                                            val dxFromDown = curPos.x - downPos.x
+                                            if (!oneHandZoomEngaged && hypot(dxFromDown, dyFromDown) >= 12f) {
+                                                oneHandZoomEngaged = true
+                                            }
+                                            if (oneHandZoomEngaged) {
+                                                val newScale = (oneHandStartScale + dyFromDown / 155f).coerceIn(1f, 4f)
+                                                val ratio = if (curScale > 0.001f) newScale / curScale else 1f
+                                                val cRelX = downPos.x - size.width / 2f
+                                                val cRelY = downPos.y - size.height / 2f
+                                                val candX = if (newScale <= 1.01f) 0f else cRelX - (cRelX - curX) * ratio
+                                                val candY = if (newScale <= 1.01f) 0f else cRelY - (cRelY - curY) * ratio
+                                                val maxX = if (newScale > 1f) (size.width * (newScale - 1f)) / 2f else 0f
+                                                val maxY = if (newScale > 1f) (size.height * (newScale - 1f)) / 2f else 0f
+                                                curScale = newScale
+                                                curX = candX.coerceIn(-maxX, maxX)
+                                                curY = candY.coerceIn(-maxY, maxY)
+                                                if (page == pagerState.currentPage) {
+                                                    activeZoomScale = curScale
+                                                    currentZoomOffset = Offset(curX, curY)
+                                                }
+                                                scope.launch {
+                                                    scaleAnim.snapTo(curScale)
+                                                    offsetXAnim.snapTo(curX)
+                                                    offsetYAnim.snapTo(curY)
+                                                }
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        } else if (pressedCount == 1 && !inlineVideoBlocking && (curScale > 1.03f || didPinchInThisGesture)) {
                                             if (curScale > 1.03f) {
                                                 val panChange = event.calculatePan()
                                                 zoomedPanDx += panChange.x
@@ -579,6 +629,9 @@ fun ViewerScreen(
                                                     rawPanY = (rawPanY + panChange.y).coerceIn(-maxY - dimY * 3f, maxY + dimY * 3f)
                                                     curX = iosSoftBound(rawPanX, maxX, dimX)
                                                     curY = iosSoftBound(rawPanY, maxY, dimY)
+                                                    if (page == pagerState.currentPage) {
+                                                        currentZoomOffset = Offset(curX, curY)
+                                                    }
                                                     scope.launch {
                                                         offsetXAnim.snapTo(curX)
                                                         offsetYAnim.snapTo(curY)
@@ -586,10 +639,9 @@ fun ViewerScreen(
                                                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                                                 }
                                             } else {
-                                                // If user already pinched in this gesture and lifted to 1 finger below 1x, avoid accidental pager swipe
                                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                                             }
-                                        } else if (pressedCount == 1 && curScale <= 1.03f && !didPinchInThisGesture && !verticalHandled) {
+                                        } else if (pressedCount == 1 && !inlineVideoBlocking && curScale <= 1.03f && !didPinchInThisGesture && !verticalHandled) {
                                             val panChange = event.calculatePan()
                                             totalDx += panChange.x
                                             totalDy += panChange.y
@@ -598,6 +650,10 @@ fun ViewerScreen(
                                             if (draggingDownThisGesture) {
                                                 dragOffsetX += panChange.x
                                                 dragOffsetY = (dragOffsetY + panChange.y).coerceAtLeast(0f)
+                                                if (!dismissHapticFired && dragOffsetY > totalHeightPx * 0.14f) {
+                                                    dismissHapticFired = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
                                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                                             } else if (totalDy < -minSwipeUpPx && abs(totalDy) > abs(totalDx) * 1.65f && !currentIsInfoExpanded) {
                                                 isInfoExpanded = true
@@ -619,7 +675,38 @@ fun ViewerScreen(
                                     } while (event.changes.any { it.pressed })
                                 } finally {
                                     isPinching = false
-                                    if (didPinchInThisGesture || curScale != 1f || zoomedPanEngaged) {
+                                    if (isSecondTapOfPair && !didPinchInThisGesture && !oneHandZoomEngaged) {
+                                        scope.launch {
+                                            val zoomSpring = spring<Float>(
+                                                dampingRatio = 0.80f,
+                                                stiffness = Spring.StiffnessMediumLow
+                                            )
+                                            if (scaleAnim.value > 1.1f) {
+                                                if (page == pagerState.currentPage) {
+                                                    activeZoomScale = 1f
+                                                    currentZoomOffset = Offset.Zero
+                                                }
+                                                launch { scaleAnim.animateTo(1f, zoomSpring) }
+                                                launch { offsetXAnim.animateTo(0f, zoomSpring) }
+                                                launch { offsetYAnim.animateTo(0f, zoomSpring) }
+                                            } else {
+                                                val targetScale = 2.6f
+                                                val centerX = totalWidthPx / 2f
+                                                val centerY = totalHeightPx / 2f
+                                                val maxX = (totalWidthPx * (targetScale - 1f)) / 2f
+                                                val maxY = (totalHeightPx * (targetScale - 1f)) / 2f
+                                                val targetX = ((centerX - downPos.x) * (targetScale - 1f)).coerceIn(-maxX, maxX)
+                                                val targetY = ((centerY - downPos.y) * (targetScale - 1f)).coerceIn(-maxY, maxY)
+                                                if (page == pagerState.currentPage) {
+                                                    activeZoomScale = targetScale
+                                                    currentZoomOffset = Offset(targetX, targetY)
+                                                }
+                                                launch { scaleAnim.animateTo(targetScale, zoomSpring) }
+                                                launch { offsetXAnim.animateTo(targetX, zoomSpring) }
+                                                launch { offsetYAnim.animateTo(targetY, zoomSpring) }
+                                            }
+                                        }
+                                    } else if (didPinchInThisGesture || oneHandZoomEngaged || curScale != 1f || zoomedPanEngaged) {
                                         val finalScale = when {
                                             curScale < 1.03f -> 1f
                                             curScale > 4f -> 4f
@@ -631,6 +718,7 @@ fun ViewerScreen(
                                         val finalY = if (finalScale <= 1.01f) 0f else curY.coerceIn(-maxY, maxY)
                                         if (page == pagerState.currentPage) {
                                             activeZoomScale = finalScale
+                                            currentZoomOffset = Offset(finalX, finalY)
                                         }
                                         if (finalScale != curScale || finalX != curX || finalY != curY) {
                                             scope.launch {
@@ -641,6 +729,18 @@ fun ViewerScreen(
                                                 launch { scaleAnim.animateTo(finalScale, bounceSpring) }
                                                 launch { offsetXAnim.animateTo(finalX, bounceSpring) }
                                                 launch { offsetYAnim.animateTo(finalY, bounceSpring) }
+                                            }
+                                        }
+                                    } else if (!draggingDownThisGesture && !verticalHandled && !inlineVideoBlocking && maxMovedFromDown < 18f && (System.currentTimeMillis() - downTime) < 280L) {
+                                        lastTapUpTimeMs = System.currentTimeMillis()
+                                        lastTapUpPos = downPos
+                                        pendingSingleTapJob?.cancel()
+                                        pendingSingleTapJob = scope.launch {
+                                            delay(285L)
+                                            if (currentIsInfoExpanded) {
+                                                isInfoExpanded = false
+                                            } else if (!currentIsDraggingToDismiss && !currentIsDismissing) {
+                                                showControls = !showControls
                                             }
                                         }
                                     }
@@ -704,15 +804,30 @@ fun ViewerScreen(
                             .then(if (activeDragCorner > 0.dp) Modifier.clip(RoundedCornerShape(activeDragCorner)) else Modifier)
                     )
 
-                    if (media.isVideo && !isInfoExpanded) {
-                        Surface(
-                            onClick = {
+                    if (media.isVideo && isCurrentPage && isPlayingInlineVideo && !isInfoExpanded) {
+                        InlineVideoPlayer(
+                            media = media,
+                            onClose = {
+                                isPlayingInlineVideo = false
+                                showControls = true
+                            },
+                            onOpenExternal = {
+                                isPlayingInlineVideo = false
                                 runCatching {
                                     val intent = Intent(Intent.ACTION_VIEW).apply {
                                         setDataAndType(media.uri, media.mimeType)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
                                     context.startActivity(intent)
+                                }
+                            }
+                        )
+                    } else if (media.isVideo && !isInfoExpanded) {
+                        Surface(
+                            onClick = {
+                                if (isCurrentPage) {
+                                    isPlayingInlineVideo = true
+                                    showControls = false
                                 }
                             },
                             shape = CircleShape,
@@ -732,9 +847,9 @@ fun ViewerScreen(
                 }
             }
 
-            // Fullscreen Top Bar (hidden when split-screen Info Sheet is expanded or during drag-dismiss)
+            // Fullscreen Top Bar (hidden during inline video, Info Sheet, or drag-dismiss)
             androidx.compose.animation.AnimatedVisibility(
-                visible = showControls && !isInfoExpanded && !isDraggingToDismiss && !isDismissing && !isOpening,
+                visible = showControls && !isPlayingInlineVideo && !isInfoExpanded && !isDraggingToDismiss && !isDismissing && !isOpening,
                 enter = fadeIn(androidx.compose.animation.core.tween(240, easing = androidx.compose.animation.core.FastOutSlowInEasing)) +
                     slideInVertically(androidx.compose.animation.core.tween(240, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { -it },
                 exit = fadeOut(androidx.compose.animation.core.tween(200, easing = androidx.compose.animation.core.FastOutSlowInEasing)) +
@@ -793,9 +908,78 @@ fun ViewerScreen(
                 }
             }
 
+            // Floating Quick Crop pill when zoomed in > 1.15x on a photo
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !currentItem.isVideo && activeZoomScale > 1.15f && !isInfoExpanded && !isDraggingToDismiss && !isDismissing && !isOpening,
+                enter = fadeIn(androidx.compose.animation.core.tween(200)) +
+                    slideInVertically(androidx.compose.animation.core.tween(200)) { -it / 2 },
+                exit = fadeOut(androidx.compose.animation.core.tween(180)) +
+                    slideOutVertically(androidx.compose.animation.core.tween(180)) { -it / 2 },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 60.dp, end = 16.dp)
+            ) {
+                Surface(
+                    onClick = {
+                        if (!isSavingQuickCrop) {
+                            isSavingQuickCrop = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            scope.launch {
+                                val savedUri = MediaRepository.saveQuickCrop(
+                                    context = context,
+                                    item = currentItem,
+                                    scale = activeZoomScale,
+                                    offsetX = currentZoomOffset.x,
+                                    offsetY = currentZoomOffset.y,
+                                    viewportW = totalWidthPx,
+                                    viewportH = totalHeightPx
+                                )
+                                isSavingQuickCrop = false
+                                if (savedUri != null) {
+                                    Toast.makeText(context, "Recorte rápido salvo em Galeria Editadas", Toast.LENGTH_SHORT).show()
+                                    onMediaChanged()
+                                } else {
+                                    Toast.makeText(context, "Não foi possível salvar o recorte.", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color(0xD91C1C20)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                    ) {
+                        if (isSavingQuickCrop) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.Crop,
+                                contentDescription = "Recortar zoom atual",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isSavingQuickCrop) "Salvando..." else "Recortar",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
             // Fullscreen Bottom Controls: Filmstrip + Minimalist Icons
             androidx.compose.animation.AnimatedVisibility(
-                visible = showControls && !isInfoExpanded && !isDraggingToDismiss && !isDismissing && !isOpening,
+                visible = showControls && !isPlayingInlineVideo && !isInfoExpanded && !isDraggingToDismiss && !isDismissing && !isOpening,
                 enter = fadeIn(androidx.compose.animation.core.tween(240, easing = androidx.compose.animation.core.FastOutSlowInEasing)) +
                     slideInVertically(androidx.compose.animation.core.tween(240, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it },
                 exit = fadeOut(androidx.compose.animation.core.tween(200, easing = androidx.compose.animation.core.FastOutSlowInEasing)) +
@@ -902,7 +1086,10 @@ fun ViewerScreen(
                                 icon = if (currentItem.isFavorite) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
                                 description = "Favorito",
                                 tint = if (currentItem.isFavorite) colors.galleryRose else Color.White,
-                                onClick = { onToggleFavorite(currentItem) }
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onToggleFavorite(currentItem)
+                                }
                             )
                             if (!currentItem.isVideo) {
                                 ViewerIconAction(
@@ -1187,7 +1374,10 @@ fun ViewerScreen(
                                         icon = if (currentItem.isFavorite) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
                                         label = if (currentItem.isFavorite) "Favorito" else "Favoritar",
                                         tint = colors.galleryRose,
-                                        onClick = { onToggleFavorite(currentItem) }
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onToggleFavorite(currentItem)
+                                        }
                                     )
                                 }
                                 item {
@@ -1197,6 +1387,16 @@ fun ViewerScreen(
                                         tint = colors.textPrimary,
                                         onClick = { onShare(currentItem) }
                                     )
+                                }
+                                if (!currentItem.isVideo) {
+                                    item {
+                                        InfoActionPill(
+                                            icon = Icons.Outlined.LocationOff,
+                                            label = "Sem EXIF",
+                                            tint = colors.primaryBlue,
+                                            onClick = { onShareClean(currentItem) }
+                                        )
+                                    }
                                 }
                                 if (!isTrashMode) {
                                     item {
@@ -1225,13 +1425,33 @@ fun ViewerScreen(
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = currentItem.name,
-                                    color = colors.textSecondary,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = currentItem.name,
+                                        color = colors.textSecondary,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            renameInput = currentItem.name.substringBeforeLast('.', currentItem.name)
+                                            showRenameDialog = true
+                                        },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Edit,
+                                            contentDescription = "Renomear arquivo",
+                                            tint = colors.primaryBlue,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = "/Armazenamento interno/Pictures/${currentItem.bucketName}/${currentItem.name}",
@@ -1375,6 +1595,42 @@ fun ViewerScreen(
             }
         )
     }
+
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = colors.surfaceCard,
+            shape = OneUIShapeMedium,
+            title = {
+                Text("Renomear arquivo", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+            },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    label = { Text("Novo nome") }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val (ok, msg) = MediaRepository.renameMediaItem(context, currentItem, renameInput)
+                        showRenameDialog = false
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        if (ok) onMediaChanged()
+                    }
+                ) {
+                    Text("Salvar", color = colors.primaryBlue, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancelar", color = colors.textSecondary)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1513,5 +1769,316 @@ private fun DetailRow(label: String, value: String) {
         Text(text = label, color = colors.textSecondary, fontSize = 12.sp)
         Spacer(modifier = Modifier.height(2.dp))
         Text(text = value, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun InlineVideoPlayer(
+    media: MediaItem,
+    onClose: () -> Unit,
+    onOpenExternal: () -> Unit
+) {
+    val density = LocalDensity.current
+    val colors = LocalOneUIColors.current
+    val haptic = LocalHapticFeedback.current
+
+    var videoViewRef by remember(media.uri) { mutableStateOf<VideoView?>(null) }
+    var mediaPlayerRef by remember(media.uri) { mutableStateOf<MediaPlayer?>(null) }
+    var isPlaying by remember(media.uri) { mutableStateOf(true) }
+    var isMuted by remember { mutableStateOf(false) }
+    var durationMs by remember(media.uri) { mutableStateOf(media.duration.coerceAtLeast(1000L)) }
+    var positionMs by remember(media.uri) { mutableStateOf(0L) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubSpeedLabel by remember { mutableStateOf<String?>(null) }
+    var skipFeedbackText by remember { mutableStateOf<String?>(null) }
+    var showVideoControls by remember { mutableStateOf(true) }
+
+    val currentDurationMs by rememberUpdatedState(durationMs)
+    val currentPositionMs by rememberUpdatedState(positionMs)
+    val currentIsPlaying by rememberUpdatedState(isPlaying)
+
+    fun formatDurationMs(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val mins = totalSec / 60L
+        val secs = totalSec % 60L
+        return String.format(Locale.US, "%d:%02d", mins, secs)
+    }
+
+    LaunchedEffect(isPlaying, isScrubbing, videoViewRef) {
+        while (isPlaying && !isScrubbing) {
+            videoViewRef?.let { vv ->
+                runCatching {
+                    val cur = vv.currentPosition.toLong()
+                    if (cur >= 0L) positionMs = cur
+                    val dur = vv.duration.toLong()
+                    if (dur > 0L) durationMs = dur
+                }
+            }
+            delay(180L)
+        }
+    }
+
+    LaunchedEffect(skipFeedbackText) {
+        if (skipFeedbackText != null) {
+            delay(650L)
+            skipFeedbackText = null
+        }
+    }
+
+    DisposableEffect(media.uri) {
+        onDispose {
+            runCatching { videoViewRef?.stopPlayback() }
+            mediaPlayerRef = null
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                VideoView(ctx).apply {
+                    setVideoURI(media.uri)
+                    setOnPreparedListener { mp ->
+                        mediaPlayerRef = mp
+                        mp.isLooping = true
+                        val dur = mp.duration.toLong()
+                        if (dur > 0L) durationMs = dur
+                        val vol = if (isMuted) 0f else 1f
+                        runCatching { mp.setVolume(vol, vol) }
+                        start()
+                        isPlaying = true
+                    }
+                    setOnErrorListener { _, _, _ ->
+                        onOpenExternal()
+                        true
+                    }
+                    videoViewRef = this
+                }
+            },
+            modifier = Modifier
+                .align(Alignment.Center)
+                .fillMaxSize()
+        )
+
+        // Gesture layer: double-tap +/-5s skip, horizontal timeline scrub (+ vertical-up 0.25x precision)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(media.id) {
+                    detectTapGestures(
+                        onTap = { showVideoControls = !showVideoControls },
+                        onDoubleTap = { tapOffset ->
+                            val vv = videoViewRef ?: return@detectTapGestures
+                            val isForward = tapOffset.x >= size.width * 0.5f
+                            val delta = if (isForward) 5000L else -5000L
+                            val target = (currentPositionMs + delta).coerceIn(0L, currentDurationMs)
+                            runCatching { vv.seekTo(target.toInt()) }
+                            positionMs = target
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            skipFeedbackText = if (isForward) "+5s" else "-5s"
+                        }
+                    )
+                }
+                .pointerInput(media.id, durationMs) {
+                    val precisionLiftPx = with(density) { 40.dp.toPx() }
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downPos = down.position
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var scrubbing = false
+                        var wasPlayingBeforeScrub = currentIsPlaying
+                        var virtualScrubMs = currentPositionMs.toFloat()
+
+                        try {
+                            do {
+                                val event = awaitPointerEvent()
+                                if (event.changes.count { it.pressed } != 1) break
+                                val ch = event.changes.first()
+                                val delta = ch.position - ch.previousPosition
+                                totalDx += delta.x
+                                totalDy += delta.y
+
+                                if (!scrubbing && abs(totalDx) > 20f && abs(totalDx) > abs(totalDy) * 1.25f) {
+                                    scrubbing = true
+                                    isScrubbing = true
+                                    showVideoControls = true
+                                    wasPlayingBeforeScrub = currentIsPlaying
+                                    if (currentIsPlaying) {
+                                        runCatching { videoViewRef?.pause() }
+                                    }
+                                    virtualScrubMs = currentPositionMs.toFloat()
+                                }
+
+                                if (scrubbing && delta.x != 0f) {
+                                    val liftUpPx = (downPos.y - ch.position.y).coerceAtLeast(0f)
+                                    val precisionMult = if (liftUpPx > precisionLiftPx) 0.25f else 1f
+                                    scrubSpeedLabel = if (precisionMult < 1f) "Precisão 0.25x" else null
+                                    val widthPx = size.width.toFloat().coerceAtLeast(300f)
+                                    val msPerPx = currentDurationMs.toFloat() / widthPx
+                                    virtualScrubMs = (virtualScrubMs + delta.x * msPerPx * precisionMult)
+                                        .coerceIn(0f, currentDurationMs.toFloat())
+                                    val targetMs = virtualScrubMs.toLong()
+                                    positionMs = targetMs
+                                    runCatching { videoViewRef?.seekTo(targetMs.toInt()) }
+                                    ch.consume()
+                                }
+                            } while (event.changes.any { it.pressed })
+                        } finally {
+                            if (scrubbing) {
+                                isScrubbing = false
+                                scrubSpeedLabel = null
+                                if (wasPlayingBeforeScrub) {
+                                    runCatching { videoViewRef?.start() }
+                                }
+                            }
+                        }
+                    }
+                }
+        )
+
+        // Centered +/-5s skip badge
+        AnimatedVisibility(
+            visible = skipFeedbackText != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = Color(0xBB000000)
+            ) {
+                Text(
+                    text = skipFeedbackText.orEmpty(),
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                )
+            }
+        }
+
+        // Top controls: Close inline player & Open External Player + Precision pill
+        AnimatedVisibility(
+            visible = showVideoControls || scrubSpeedLabel != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(listOf(Color(0xD0000000), Color.Transparent))
+                )
+                .statusBarsPadding()
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                IconButton(onClick = onClose) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Fechar player", tint = Color.White)
+                }
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    scrubSpeedLabel?.let { label ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = colors.primaryBlue.copy(alpha = 0.88f)
+                        ) {
+                            Text(
+                                text = label,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+                IconButton(onClick = onOpenExternal) {
+                    Icon(Icons.Rounded.OpenInNew, contentDescription = "Abrir em player externo", tint = Color.White)
+                }
+            }
+        }
+
+        // Bottom timeline + Play/Pause + Mute
+        AnimatedVisibility(
+            visible = showVideoControls || isScrubbing,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(listOf(Color.Transparent, Color(0xD9000000)))
+                )
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val sliderFraction = if (durationMs > 0L) {
+                    (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                Slider(
+                    value = sliderFraction,
+                    onValueChange = { frac ->
+                        isScrubbing = true
+                        val target = (frac * durationMs).toLong().coerceIn(0L, durationMs)
+                        positionMs = target
+                        runCatching { videoViewRef?.seekTo(target.toInt()) }
+                    },
+                    onValueChangeFinished = {
+                        isScrubbing = false
+                    },
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = colors.primaryBlue,
+                        inactiveTrackColor = Color(0x55FFFFFF)
+                    )
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    IconButton(onClick = {
+                        val vv = videoViewRef ?: return@IconButton
+                        if (isPlaying) {
+                            runCatching { vv.pause() }
+                            isPlaying = false
+                        } else {
+                            runCatching { vv.start() }
+                            isPlaying = true
+                        }
+                    }) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Pausar" else "Reproduzir",
+                            tint = Color.White
+                        )
+                    }
+                    Text(
+                        text = "${formatDurationMs(positionMs)} / ${formatDurationMs(durationMs)}",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = {
+                        isMuted = !isMuted
+                        val vol = if (isMuted) 0f else 1f
+                        runCatching { mediaPlayerRef?.setVolume(vol, vol) }
+                    }) {
+                        Icon(
+                            imageVector = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = if (isMuted) "Ativar som" else "Silenciar",
+                            tint = Color.White
+                        )
+                    }
+                }
+            }
+        }
     }
 }

@@ -16,16 +16,20 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.toArgb
+import androidx.core.content.FileProvider
 import com.oneui.gallery.model.AlbumItem
+import com.oneui.gallery.model.BuiltInFilters
 import com.oneui.gallery.model.CollageLayout
 import com.oneui.gallery.model.CropAspect
 import com.oneui.gallery.model.DrawStroke
+import com.oneui.gallery.model.EditRecipe
 import com.oneui.gallery.model.MediaItem
 import com.oneui.gallery.model.OverlayTextItem
 import com.oneui.gallery.model.StoryItem
@@ -52,6 +56,111 @@ object MediaRepository {
     private const val KEY_DARK_MODE = "dark_mode"
     private const val KEY_CUSTOM_ALBUMS = "custom_albums"
     private const val KEY_ALBUM_OVERRIDES = "album_overrides"
+    private const val KEY_HIDE_SCREENSHOTS = "hide_screenshots"
+    private const val KEY_PINNED_ALBUMS = "pinned_album_ids"
+    private const val KEY_ALBUM_COVERS = "custom_album_covers"
+    private const val KEY_NAME_OVERRIDES = "name_overrides"
+
+    var copiedEditRecipe: EditRecipe? = null
+
+    fun isHideScreenshots(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HIDE_SCREENSHOTS, false)
+    }
+
+    fun setHideScreenshots(context: Context, hide: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_HIDE_SCREENSHOTS, hide)
+            .apply()
+    }
+
+    fun getPinnedAlbumIds(context: Context): Set<String> {
+        return getIdSet(context, KEY_PINNED_ALBUMS)
+    }
+
+    fun togglePinAlbum(context: Context, albumId: String): Boolean {
+        val pinned = getIdSet(context, KEY_PINNED_ALBUMS)
+        val nowPinned = if (pinned.contains(albumId)) {
+            pinned.remove(albumId)
+            false
+        } else {
+            pinned.add(albumId)
+            true
+        }
+        saveIdSet(context, KEY_PINNED_ALBUMS, pinned)
+        return nowPinned
+    }
+
+    fun getCustomAlbumCovers(context: Context): Map<String, String> {
+        val raw = getIdSet(context, KEY_ALBUM_COVERS)
+        val map = mutableMapOf<String, String>()
+        raw.forEach { entry ->
+            val sep = entry.indexOf('|')
+            if (sep > 0 && sep < entry.lastIndex) {
+                map[entry.substring(0, sep)] = entry.substring(sep + 1)
+            }
+        }
+        return map
+    }
+
+    fun setCustomAlbumCover(context: Context, albumId: String, uriString: String?) {
+        val raw = getIdSet(context, KEY_ALBUM_COVERS)
+            .filterNot { it.startsWith("$albumId|") }
+            .toMutableSet()
+        if (!uriString.isNullOrBlank()) {
+            raw.add("$albumId|$uriString")
+        }
+        saveIdSet(context, KEY_ALBUM_COVERS, raw)
+    }
+
+    private fun getNameOverridesMap(context: Context): Map<Long, String> {
+        val raw = getIdSet(context, KEY_NAME_OVERRIDES)
+        val map = mutableMapOf<Long, String>()
+        raw.forEach { entry ->
+            val sep = entry.indexOf('|')
+            if (sep > 0 && sep < entry.lastIndex) {
+                entry.substring(0, sep).toLongOrNull()?.let { id ->
+                    map[id] = entry.substring(sep + 1)
+                }
+            }
+        }
+        return map
+    }
+
+    fun renameMediaItem(context: Context, item: MediaItem, newNameRaw: String): Pair<Boolean, String> {
+        val sanitized = newNameRaw.replace("/", "").replace("\\", "").replace("|", "").trim()
+        if (sanitized.isBlank()) return false to "Nome inválido."
+        val origExt = item.name.substringAfterLast('.', "")
+        val finalName = if (origExt.isNotBlank() && !sanitized.contains('.')) {
+            "$sanitized.$origExt"
+        } else {
+            sanitized
+        }
+        val renamedViaStore = runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
+            }
+            context.contentResolver.update(item.uri, values, null, null) > 0
+        }.getOrDefault(false)
+
+        if (renamedViaStore) {
+            // Remove local override if OS rename succeeded
+            val set = getIdSet(context, KEY_NAME_OVERRIDES)
+                .filterNot { it.startsWith("${item.id}|") }
+                .toMutableSet()
+            saveIdSet(context, KEY_NAME_OVERRIDES, set)
+            return true to "Arquivo renomeado!"
+        }
+
+        // Fallback para Android 11+ Scoped Storage quando o arquivo pertence a outro app
+        val set = getIdSet(context, KEY_NAME_OVERRIDES)
+            .filterNot { it.startsWith("${item.id}|") }
+            .toMutableSet()
+        set.add("${item.id}|$finalName")
+        saveIdSet(context, KEY_NAME_OVERRIDES, set)
+        return true to "Renomeado na galeria"
+    }
 
     fun isDarkMode(context: Context): Boolean? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -226,6 +335,156 @@ object MediaRepository {
         copiedCount
     }
 
+    suspend fun createExifStrippedShareUris(
+        context: Context,
+        items: List<MediaItem>
+    ): List<Uri> = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "clean_share").apply {
+            if (!exists()) mkdirs()
+        }
+        val cutoff = System.currentTimeMillis() - 86_400_000L
+        dir.listFiles()?.forEach { f -> if (f.lastModified() < cutoff) f.delete() }
+
+        val outUris = mutableListOf<Uri>()
+        items.forEachIndexed { idx, item ->
+            if (item.isVideo) {
+                outUris.add(item.uri)
+            } else {
+                var orientationDeg = 0f
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    runCatching {
+                        context.contentResolver.openInputStream(item.uri)?.use { stream ->
+                            val exif = ExifInterface(stream)
+                            orientationDeg = when (
+                                exif.getAttributeInt(
+                                    ExifInterface.TAG_ORIENTATION,
+                                    ExifInterface.ORIENTATION_NORMAL
+                                )
+                            ) {
+                                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                                else -> 0f
+                            }
+                        }
+                    }
+                }
+                val bmp = decodeSampledBitmap(context, item.uri, 2560)
+                if (bmp != null) {
+                    val finalBmp = if (orientationDeg != 0f) {
+                        val m = Matrix().apply { postRotate(orientationDeg) }
+                        Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also {
+                            if (it !== bmp) bmp.recycle()
+                        }
+                    } else bmp
+                    val cleanFile = File(dir, "share_clean_${System.currentTimeMillis()}_${idx}.jpg")
+                    val ok = runCatching {
+                        FileOutputStream(cleanFile).use { out ->
+                            finalBmp.compress(Bitmap.CompressFormat.JPEG, 94, out)
+                        }
+                        true
+                    }.getOrDefault(false)
+                    finalBmp.recycle()
+                    if (ok) {
+                        val contentUri = runCatching {
+                            FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                cleanFile
+                            )
+                        }.getOrNull()
+                        outUris.add(contentUri ?: item.uri)
+                    } else {
+                        outUris.add(item.uri)
+                    }
+                } else {
+                    outUris.add(item.uri)
+                }
+            }
+        }
+        outUris
+    }
+
+    suspend fun applyEditRecipeToBatch(
+        context: Context,
+        items: List<MediaItem>,
+        recipe: EditRecipe
+    ): Int = withContext(Dispatchers.IO) {
+        val preset = BuiltInFilters.presets.firstOrNull { it.id == recipe.filterId }
+            ?: BuiltInFilters.presets.first()
+        var savedCount = 0
+        items.filter { !it.isVideo }.forEach { item ->
+            val saved = saveEditedImage(
+                context = context,
+                sourceUri = item.uri,
+                rotationDegrees = 0f,
+                flipH = false,
+                flipV = false,
+                cropAspect = CropAspect.FREE,
+                filterMatrix = preset.matrix,
+                brightness = recipe.brightness,
+                contrast = recipe.contrast,
+                saturation = recipe.saturation,
+                warmth = recipe.warmth,
+                vignette = recipe.vignette,
+                strokes = emptyList(),
+                overlayTexts = emptyList(),
+                previewWidth = 0f,
+                previewHeight = 0f
+            )
+            if (saved != null) savedCount++
+        }
+        savedCount
+    }
+
+    suspend fun saveQuickCrop(
+        context: Context,
+        item: MediaItem,
+        scale: Float,
+        offsetX: Float,
+        offsetY: Float,
+        viewportW: Float,
+        viewportH: Float
+    ): Uri? = withContext(Dispatchers.IO) {
+        if (item.isVideo || viewportW <= 1f || viewportH <= 1f || scale <= 1.01f) return@withContext null
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching {
+            context.contentResolver.openInputStream(item.uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+        }
+        val imgW = (if (opts.outWidth > 0) opts.outWidth else item.width).toFloat().coerceAtLeast(1f)
+        val imgH = (if (opts.outHeight > 0) opts.outHeight else item.height).toFloat().coerceAtLeast(1f)
+        val fitScale = min(viewportW / imgW, viewportH / imgH)
+        val fitW = (imgW * fitScale).coerceAtLeast(1f)
+        val fitH = (imgH * fitScale).coerceAtLeast(1f)
+
+        val nxLeft = ((-viewportW * 0.5f - offsetX) / (fitW * scale) + 0.5f).coerceIn(0f, 0.94f)
+        val nxRight = ((viewportW * 0.5f - offsetX) / (fitW * scale) + 0.5f).coerceIn(nxLeft + 0.05f, 1f)
+        val nyTop = ((-viewportH * 0.5f - offsetY) / (fitH * scale) + 0.5f).coerceIn(0f, 0.94f)
+        val nyBottom = ((viewportH * 0.5f - offsetY) / (fitH * scale) + 0.5f).coerceIn(nyTop + 0.05f, 1f)
+
+        saveEditedImage(
+            context = context,
+            sourceUri = item.uri,
+            rotationDegrees = 0f,
+            flipH = false,
+            flipV = false,
+            cropAspect = CropAspect.FREE,
+            filterMatrix = BuiltInFilters.presets.first().matrix,
+            brightness = 0f,
+            contrast = 1f,
+            saturation = 1f,
+            warmth = 0f,
+            vignette = 0f,
+            strokes = emptyList(),
+            overlayTexts = emptyList(),
+            previewWidth = 0f,
+            previewHeight = 0f,
+            cropRectNorm = Rect(nxLeft, nyTop, nxRight, nyBottom)
+        )
+    }
+
     suspend fun deletePermanently(context: Context, items: List<MediaItem>) = withContext(Dispatchers.IO) {
         val trashed = getIdSet(context, KEY_TRASHED)
         val favs = getIdSet(context, KEY_FAVORITES)
@@ -248,6 +507,7 @@ object MediaRepository {
         val trashed = getIdSet(context, KEY_TRASHED)
         val privates = getIdSet(context, KEY_PRIVATE)
         val albumOverrides = getAlbumOverridesMap(context)
+        val nameOverrides = getNameOverridesMap(context)
         val result = mutableListOf<MediaItem>()
 
         val now = Calendar.getInstance()
@@ -318,7 +578,7 @@ object MediaRepository {
                         MediaItem(
                             id = id,
                             uri = uri,
-                            name = cursor.getString(nameCol) ?: "Imagem_$id",
+                            name = nameOverrides[id] ?: (cursor.getString(nameCol) ?: "Imagem_$id"),
                             dateTaken = dateTaken,
                             size = cursor.getLong(sizeCol),
                             width = cursor.getInt(widthCol),
@@ -383,7 +643,7 @@ object MediaRepository {
                         MediaItem(
                             id = id,
                             uri = uri,
-                            name = cursor.getString(nameCol) ?: "Video_$id",
+                            name = nameOverrides[id] ?: (cursor.getString(nameCol) ?: "Video_$id"),
                             dateTaken = dateTaken,
                             size = cursor.getLong(sizeCol),
                             width = cursor.getInt(widthCol),
@@ -408,22 +668,25 @@ object MediaRepository {
 
     fun buildAlbums(
         activeItems: List<MediaItem>,
-        customAlbums: List<Pair<String, String>> = emptyList()
+        customAlbums: List<Pair<String, String>> = emptyList(),
+        pinnedAlbumIds: Set<String> = emptySet(),
+        customCovers: Map<String, String> = emptyMap()
     ): List<AlbumItem> {
         val grouped = activeItems
             .groupBy { it.bucketId }
             .mapNotNull { (bucketId, items) ->
                 val sorted = items.sortedByDescending { it.dateTaken }
                 val first = sorted.firstOrNull() ?: return@mapNotNull null
+                val customCoverUri = customCovers[bucketId]?.let { runCatching { Uri.parse(it) }.getOrNull() }
                 AlbumItem(
                     id = bucketId,
                     name = first.bucketName,
-                    coverUri = first.uri,
+                    coverUri = customCoverUri ?: first.uri,
                     items = sorted,
-                    videoCount = sorted.count { it.isVideo }
+                    videoCount = sorted.count { it.isVideo },
+                    isPinned = pinnedAlbumIds.contains(bucketId)
                 )
             }
-            .sortedByDescending { it.items.size }
             .toMutableList()
 
         customAlbums.forEach { (customId, customName) ->
@@ -431,18 +694,23 @@ object MediaRepository {
                 it.id == customId || it.name.equals(customName, ignoreCase = true)
             }
             if (!exists) {
+                val customCoverUri = customCovers[customId]?.let { runCatching { Uri.parse(it) }.getOrNull() }
                 grouped.add(
                     AlbumItem(
                         id = customId,
                         name = customName,
-                        coverUri = Uri.EMPTY,
+                        coverUri = customCoverUri ?: Uri.EMPTY,
                         items = emptyList(),
-                        videoCount = 0
+                        videoCount = 0,
+                        isPinned = pinnedAlbumIds.contains(customId)
                     )
                 )
             }
         }
-        return grouped
+        return grouped.sortedWith(
+            compareByDescending<AlbumItem> { it.isPinned }
+                .thenByDescending { it.items.size }
+        )
     }
 
     fun buildStories(activeItems: List<MediaItem>): List<StoryItem> {

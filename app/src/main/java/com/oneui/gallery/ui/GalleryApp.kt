@@ -9,6 +9,9 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -38,6 +41,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,11 +49,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -72,6 +78,7 @@ import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DeleteForever
@@ -80,12 +87,15 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.LocationOff
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -100,6 +110,7 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material3.AlertDialog
@@ -153,8 +164,10 @@ import kotlin.math.exp
 import kotlin.math.hypot
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -212,6 +225,11 @@ private enum class TimelineScale(
     MONTH("Por Mês", 5, 0, 1.5f),
     YEAR("Por Ano", 6, 0, 1.5f)
 }
+
+private data class UndoBannerState(
+    val message: String,
+    val onUndo: () -> Unit
+)
 
 private fun groupMediaByTimelineScale(
     items: List<MediaItem>,
@@ -344,12 +362,27 @@ fun GalleryApp() {
     var pinError by remember { mutableStateOf<String?>(null) }
 
     var customAlbumsVersion by remember { mutableIntStateOf(0) }
+    var hideScreenshots by remember { mutableStateOf(MediaRepository.isHideScreenshots(context)) }
+    var scrollToTopTrigger by remember { mutableIntStateOf(0) }
+    var undoBanner by remember { mutableStateOf<UndoBannerState?>(null) }
+    val dropZoneBounds = remember { HashMap<String, Rect>() }
+    var hoveredDropZone by remember { mutableStateOf<String?>(null) }
+    var albumMenuTarget by remember { mutableStateOf<AlbumItem?>(null) }
+    var coverPickerAlbum by remember { mutableStateOf<AlbumItem?>(null) }
+
     var pendingTrashItems by remember { mutableStateOf<List<MediaItem>?>(null) }
     var pendingPermanentDeleteItems by remember { mutableStateOf<List<MediaItem>?>(null) }
     var albumActionMode by remember { mutableStateOf<String?>(null) } // "move" or "copy"
     var showCreateAlbumDialog by remember { mutableStateOf(false) }
     var newAlbumName by remember { mutableStateOf("") }
     var showSelectionMoreMenu by remember { mutableStateOf(false) }
+
+    LaunchedEffect(undoBanner) {
+        if (undoBanner != null) {
+            delay(4200L)
+            undoBanner = null
+        }
+    }
 
     fun refreshMedia() {
         if (!hasPermission) return
@@ -395,6 +428,100 @@ fun GalleryApp() {
         }
     }
 
+    fun shareItemsClean(items: List<MediaItem>) {
+        if (items.isEmpty()) return
+        scope.launch {
+            val cleanUris = MediaRepository.createExifStrippedShareUris(context, items)
+            if (cleanUris.isEmpty()) {
+                Toast.makeText(context, "Não foi possível preparar mídia sem EXIF.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            runCatching {
+                val intent = if (cleanUris.size == 1) {
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = items.first().mimeType
+                        putExtra(Intent.EXTRA_STREAM, cleanUris.first())
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } else {
+                    Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                        type = "*/*"
+                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(cleanUris))
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+                context.startActivity(Intent.createChooser(intent, "Compartilhar sem metadados EXIF"))
+            }
+        }
+    }
+
+    fun performMoveToTrashWithUndo(targets: List<MediaItem>) {
+        if (targets.isEmpty()) return
+        val ids = targets.map { it.id }
+        MediaRepository.moveToTrash(context, ids)
+        refreshMedia()
+        val msg = if (ids.size == 1) "Movido para a Lixeira" else "${ids.size} itens movidos para a Lixeira"
+        undoBanner = UndoBannerState(
+            message = msg,
+            onUndo = {
+                MediaRepository.restoreFromTrash(context, ids)
+                refreshMedia()
+                Toast.makeText(context, "Movimentação desfeita", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    fun performMoveToAlbumWithUndo(targets: List<MediaItem>, targetAlbumId: String, targetAlbumName: String) {
+        if (targets.isEmpty()) return
+        val prevBucketById = targets.map { it to (it.bucketId to it.bucketName) }
+        val movedIds = targets.map { it.id }
+        MediaRepository.moveItemsToAlbum(
+            context = context,
+            ids = movedIds,
+            targetAlbumId = targetAlbumId,
+            targetAlbumName = targetAlbumName
+        )
+        customAlbumsVersion++
+        refreshMedia()
+        undoBanner = UndoBannerState(
+            message = "${movedIds.size} item(ns) movido(s) para $targetAlbumName",
+            onUndo = {
+                prevBucketById.groupBy({ it.second }, { it.first.id }).forEach { (bucketPair, ids) ->
+                    MediaRepository.moveItemsToAlbum(
+                        context = context,
+                        ids = ids,
+                        targetAlbumId = bucketPair.first,
+                        targetAlbumName = bucketPair.second
+                    )
+                }
+                customAlbumsVersion++
+                refreshMedia()
+                Toast.makeText(context, "Movimentação desfeita", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    fun pasteEditsToTargets(targets: List<MediaItem>) {
+        val recipe = MediaRepository.copiedEditRecipe
+        if (recipe == null) {
+            Toast.makeText(context, "Copie um estilo de edição no editor primeiro.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val photos = targets.filter { !it.isVideo }
+        if (photos.isEmpty()) {
+            Toast.makeText(context, "Selecione ao menos uma foto.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            Toast.makeText(context, "Aplicando edições em ${photos.size} foto(s)...", Toast.LENGTH_SHORT).show()
+            val savedCount = MediaRepository.applyEditRecipeToBatch(context, photos, recipe)
+            selectionMode = false
+            selectedIds.clear()
+            refreshMedia()
+            Toast.makeText(context, "$savedCount foto(s) salva(s) em Galeria Editadas!", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     OneUITheme(darkTheme = isDarkMode) {
         val colors = LocalOneUIColors.current
 
@@ -402,14 +529,52 @@ fun GalleryApp() {
         val privateItems = remember(allMedia) { allMedia.filter { !it.isTrashed && it.isPrivate } }
         val trashedItems = remember(allMedia) { allMedia.filter { it.isTrashed } }
         val albums = remember(activeItems, customAlbumsVersion) {
-            MediaRepository.buildAlbums(activeItems, MediaRepository.getCustomAlbums(context))
+            MediaRepository.buildAlbums(
+                activeItems = activeItems,
+                customAlbums = MediaRepository.getCustomAlbums(context),
+                pinnedAlbumIds = MediaRepository.getPinnedAlbumIds(context),
+                customCovers = MediaRepository.getCustomAlbumCovers(context)
+            )
         }
         val stories = remember(activeItems) { MediaRepository.buildStories(activeItems) }
 
-        fun openPrivateAlbum() {
+        fun openPinFallback() {
             pinInput = ""
             pinError = null
             showPinDialogMode = "unlock_private"
+        }
+
+        fun openPrivateAlbum() {
+            val activity = context as? FragmentActivity
+            val bm = BiometricManager.from(context)
+            val canAuth = bm.canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK
+            ) == BiometricManager.BIOMETRIC_SUCCESS
+
+            if (activity != null && canAuth) {
+                val prompt = BiometricPrompt(
+                    activity,
+                    ContextCompat.getMainExecutor(context),
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            showPinDialogMode = null
+                            collectionRoute = CollectionRoute.Private
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            openPinFallback()
+                        }
+                    }
+                )
+                val info = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Álbum Privado")
+                    .setSubtitle("Use sua biometria ou toque em Usar PIN")
+                    .setNegativeButtonText("Usar PIN")
+                    .build()
+                prompt.authenticate(info)
+            } else {
+                openPinFallback()
+            }
         }
 
         fun openChangePrivatePin() {
@@ -418,9 +583,17 @@ fun GalleryApp() {
             showPinDialogMode = "change_pin"
         }
 
-        val displayedPictures = remember(activeItems, searchQuery) {
-            if (searchQuery.isBlank()) activeItems
-            else activeItems.filter {
+        val displayedPictures = remember(activeItems, searchQuery, hideScreenshots) {
+            val base = if (hideScreenshots && !searchQuery.contains("screenshot", ignoreCase = true) && !searchQuery.contains("captura", ignoreCase = true)) {
+                activeItems.filterNot {
+                    it.bucketName.contains("Screenshot", ignoreCase = true) ||
+                        it.name.startsWith("Screenshot", ignoreCase = true)
+                }
+            } else {
+                activeItems
+            }
+            if (searchQuery.isBlank()) base
+            else base.filter {
                 it.name.contains(searchQuery, ignoreCase = true) ||
                     it.bucketName.contains(searchQuery, ignoreCase = true) ||
                     (searchQuery.equals("Favoritos", ignoreCase = true) && it.isFavorite)
@@ -431,9 +604,12 @@ fun GalleryApp() {
             enabled = editingItem != null || editingCollageItems != null ||
                 activeStory != null || collectionRoute != null || selectionMode || showSearch ||
                 showPinDialogMode != null || pendingTrashItems != null ||
-                pendingPermanentDeleteItems != null || albumActionMode != null || showCreateAlbumDialog
+                pendingPermanentDeleteItems != null || albumActionMode != null || showCreateAlbumDialog ||
+                albumMenuTarget != null || coverPickerAlbum != null
         ) {
             when {
+                coverPickerAlbum != null -> coverPickerAlbum = null
+                albumMenuTarget != null -> albumMenuTarget = null
                 showCreateAlbumDialog -> showCreateAlbumDialog = false
                 albumActionMode != null -> albumActionMode = null
                 pendingPermanentDeleteItems != null -> pendingPermanentDeleteItems = null
@@ -608,6 +784,8 @@ fun GalleryApp() {
                                         albumActionMode = "move"
                                         showCreateAlbumDialog = true
                                     },
+                                    onPasteEdits = { photos -> pasteEditsToTargets(photos) },
+                                    onShareClean = { targets -> shareItemsClean(targets) },
                                     onPlaySlideshow = { photos ->
                                         if (photos.isNotEmpty()) {
                                             activeStory = StoryItem(
@@ -675,6 +853,8 @@ fun GalleryApp() {
                                 selectedCount = selectedRouteItems.size,
                                 canCollage = selectedPhotos.size in 2..6,
                                 isPrivateRoute = isPrivateRoute,
+                                dropZoneBounds = dropZoneBounds,
+                                hoveredDropZone = hoveredDropZone,
                                 onShare = { shareItems(selectedRouteItems) },
                                 onMoveToAlbum = { albumActionMode = "move" },
                                 onFavorite = {
@@ -731,6 +911,34 @@ fun GalleryApp() {
                         selectionMode = selectionMode,
                         selectedIds = selectedIds,
                         thumbnailBounds = thumbnailBounds,
+                        dropZoneBounds = if (!isTrashRoute) dropZoneBounds else null,
+                        onHoveredDropZoneChange = { hoveredDropZone = it },
+                        onDropOnZone = { zone ->
+                            val targets = routeItems.filter { selectedIds.contains(it.id) }
+                            when (zone) {
+                                "move" -> albumActionMode = "move"
+                                "favorite" -> {
+                                    MediaRepository.setFavorites(context, targets.map { it.id }, true)
+                                    selectionMode = false
+                                    selectedIds.clear()
+                                    refreshMedia()
+                                    Toast.makeText(context, "Adicionado aos Favoritos", Toast.LENGTH_SHORT).show()
+                                }
+                                "private" -> {
+                                    if (isPrivateRoute) {
+                                        MediaRepository.removeFromPrivate(context, targets.map { it.id })
+                                        Toast.makeText(context, "Removido do Álbum Privado", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        MediaRepository.moveToPrivate(context, targets.map { it.id })
+                                        Toast.makeText(context, "Movido para o Álbum Privado", Toast.LENGTH_SHORT).show()
+                                    }
+                                    selectionMode = false
+                                    selectedIds.clear()
+                                    refreshMedia()
+                                }
+                                "delete" -> pendingTrashItems = targets
+                            }
+                        },
                         onToggleSelect = { id ->
                             if (selectedIds.contains(id)) selectedIds.remove(id) else selectedIds.add(id)
                             if (selectedIds.isEmpty()) selectionMode = false
@@ -808,6 +1016,8 @@ fun GalleryApp() {
                                 albumActionMode = "move"
                                 showCreateAlbumDialog = true
                             },
+                            onPasteEdits = { photos -> pasteEditsToTargets(photos) },
+                            onShareClean = { targets -> shareItemsClean(targets) },
                             onPlaySlideshow = { photos ->
                                 if (photos.isNotEmpty()) {
                                     activeStory = StoryItem(
@@ -886,6 +1096,29 @@ fun GalleryApp() {
                                         onClick = {
                                             showOverflowMenu = false
                                             timelineScale = TimelineScale.entries[(timelineScale.ordinal + 1) % TimelineScale.entries.size]
+                                        }
+                                    )
+                                }
+                                if (currentTab == GalleryTab.PICTURES) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (hideScreenshots) "Mostrar capturas de tela" else "Ocultar capturas de tela",
+                                                color = colors.textPrimary,
+                                                fontSize = 15.sp
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                if (hideScreenshots) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                                                null,
+                                                tint = colors.textPrimary
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            hideScreenshots = !hideScreenshots
+                                            MediaRepository.setHideScreenshots(context, hideScreenshots)
                                         }
                                     )
                                 }
@@ -990,6 +1223,8 @@ fun GalleryApp() {
                             selectedCount = selectedMainItems.size,
                             canCollage = selectedPhotos.size in 2..6,
                             isPrivateRoute = false,
+                            dropZoneBounds = dropZoneBounds,
+                            hoveredDropZone = hoveredDropZone,
                             onShare = { shareItems(selectedMainItems) },
                             onMoveToAlbum = { albumActionMode = "move" },
                             onFavorite = {
@@ -1018,7 +1253,11 @@ fun GalleryApp() {
                             currentTab = currentTab,
                             isSearchOpen = showSearch,
                             onSelectTab = { tab ->
-                                currentTab = tab
+                                if (tab == GalleryTab.PICTURES && currentTab == GalleryTab.PICTURES) {
+                                    scrollToTopTrigger++
+                                } else {
+                                    currentTab = tab
+                                }
                                 if (tab != GalleryTab.PICTURES) showSearch = false
                             },
                             onToggleSearch = {
@@ -1075,6 +1314,31 @@ fun GalleryApp() {
                                 selectionMode = selectionMode,
                                 selectedIds = selectedIds,
                                 thumbnailBounds = thumbnailBounds,
+                                scrollToTopTrigger = scrollToTopTrigger,
+                                dropZoneBounds = dropZoneBounds,
+                                onHoveredDropZoneChange = { hoveredDropZone = it },
+                                onRequestAlbumsTab = { currentTab = GalleryTab.ALBUMS },
+                                onDropOnZone = { zone ->
+                                    val targets = displayedPictures.filter { selectedIds.contains(it.id) }
+                                    when (zone) {
+                                        "move" -> albumActionMode = "move"
+                                        "favorite" -> {
+                                            MediaRepository.setFavorites(context, targets.map { it.id }, true)
+                                            selectionMode = false
+                                            selectedIds.clear()
+                                            refreshMedia()
+                                            Toast.makeText(context, "Adicionado aos Favoritos", Toast.LENGTH_SHORT).show()
+                                        }
+                                        "private" -> {
+                                            MediaRepository.moveToPrivate(context, targets.map { it.id })
+                                            selectionMode = false
+                                            selectedIds.clear()
+                                            refreshMedia()
+                                            Toast.makeText(context, "Movido para o Álbum Privado", Toast.LENGTH_SHORT).show()
+                                        }
+                                        "delete" -> pendingTrashItems = targets
+                                    }
+                                },
                                 onToggleSelect = { id ->
                                     if (selectedIds.contains(id)) selectedIds.remove(id) else selectedIds.add(id)
                                     if (selectedIds.isEmpty()) selectionMode = false
@@ -1097,7 +1361,19 @@ fun GalleryApp() {
                         activeItems = activeItems,
                         privateCount = privateItems.size,
                         trashedCount = trashedItems.size,
-                        onAlbumClick = { album -> collectionRoute = CollectionRoute.Album(album) },
+                        selectionMode = selectionMode,
+                        selectedCount = selectedIds.size,
+                        onAlbumClick = { album ->
+                            if (selectionMode && selectedIds.isNotEmpty()) {
+                                val targets = allMedia.filter { selectedIds.contains(it.id) }
+                                selectionMode = false
+                                selectedIds.clear()
+                                performMoveToAlbumWithUndo(targets, album.id, album.name)
+                            } else {
+                                collectionRoute = CollectionRoute.Album(album)
+                            }
+                        },
+                        onAlbumLongClick = { album -> albumMenuTarget = album },
                         onOpenFavorites = { collectionRoute = CollectionRoute.Favorites },
                         onOpenVideos = { collectionRoute = CollectionRoute.Videos },
                         onOpenRecent = { collectionRoute = CollectionRoute.Recent },
@@ -1245,16 +1521,10 @@ fun GalleryApp() {
                     confirmButton = {
                         TextButton(
                             onClick = {
-                                MediaRepository.moveToTrash(context, trashTargets.map { it.id })
                                 pendingTrashItems = null
                                 selectionMode = false
                                 selectedIds.clear()
-                                refreshMedia()
-                                Toast.makeText(
-                                    context,
-                                    if (trashTargets.size == 1) "Movido para a Lixeira" else "${trashTargets.size} itens movidos para a Lixeira",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                performMoveToTrashWithUndo(trashTargets)
                             }
                         ) {
                             Text("Mover para a Lixeira", color = colors.galleryRose, fontWeight = FontWeight.Bold)
@@ -1391,19 +1661,11 @@ fun GalleryApp() {
                                                     ).show()
                                                 }
                                             } else {
-                                                MediaRepository.moveItemsToAlbum(
-                                                    context = context,
-                                                    ids = actionTargets.map { it.id },
+                                                performMoveToAlbumWithUndo(
+                                                    targets = actionTargets,
                                                     targetAlbumId = album.id,
                                                     targetAlbumName = album.name
                                                 )
-                                                customAlbumsVersion++
-                                                refreshMedia()
-                                                Toast.makeText(
-                                                    context,
-                                                    "${actionTargets.size} item(ns) movido(s) para ${album.name}",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
                                             }
                                         }
                                         .padding(horizontal = 12.dp, vertical = 10.dp)
@@ -1495,19 +1757,11 @@ fun GalleryApp() {
                                             ).show()
                                         }
                                     } else {
-                                        MediaRepository.moveItemsToAlbum(
-                                            context = context,
-                                            ids = actionTargets.map { it.id },
+                                        performMoveToAlbumWithUndo(
+                                            targets = actionTargets,
                                             targetAlbumId = createdId,
                                             targetAlbumName = createdName
                                         )
-                                        customAlbumsVersion++
-                                        refreshMedia()
-                                        Toast.makeText(
-                                            context,
-                                            "Álbum \"$createdName\" criado com ${actionTargets.size} item(ns)!",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
                                     }
                                 } else {
                                     Toast.makeText(context, "Álbum \"$createdName\" criado!", Toast.LENGTH_SHORT).show()
@@ -1565,15 +1819,16 @@ fun GalleryApp() {
                         },
                         onEdit = { item -> editingItem = item },
                         onShare = { item -> shareItems(listOf(item)) },
+                        onShareClean = { item -> shareItemsClean(listOf(item)) },
+                        onMediaChanged = { refreshMedia() },
                         onTrashOrRestore = { item ->
                             if (isTrash) {
                                 MediaRepository.restoreFromTrash(context, listOf(item.id))
+                                refreshMedia()
                                 Toast.makeText(context, "Restaurado para a galeria", Toast.LENGTH_SHORT).show()
                             } else {
-                                MediaRepository.moveToTrash(context, listOf(item.id))
-                                Toast.makeText(context, "Movido para a Lixeira", Toast.LENGTH_SHORT).show()
+                                performMoveToTrashWithUndo(listOf(item))
                             }
-                            refreshMedia()
                         },
                         onPermanentDelete = { item ->
                             scope.launch {
@@ -1645,6 +1900,192 @@ fun GalleryApp() {
                         story = story,
                         onClose = { activeStory = null }
                     )
+                }
+            }
+
+            val targetAlbumMenu = albumMenuTarget
+            if (targetAlbumMenu != null) {
+                AlertDialog(
+                    onDismissRequest = { albumMenuTarget = null },
+                    containerColor = colors.surfaceCard,
+                    shape = OneUIShapeMedium,
+                    title = {
+                        Text(
+                            text = targetAlbumMenu.name,
+                            color = colors.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        val nowPinned = MediaRepository.togglePinAlbum(context, targetAlbumMenu.id)
+                                        customAlbumsVersion++
+                                        albumMenuTarget = null
+                                        Toast.makeText(
+                                            context,
+                                            if (nowPinned) "Álbum fixado no topo" else "Álbum desafixado",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 12.dp)
+                            ) {
+                                Icon(Icons.Rounded.PushPin, null, tint = colors.primaryBlue, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = if (targetAlbumMenu.isPinned) "Desafixar do topo" else "Fixar no topo",
+                                    color = colors.textPrimary,
+                                    fontSize = 15.sp
+                                )
+                            }
+                            if (targetAlbumMenu.items.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            coverPickerAlbum = targetAlbumMenu
+                                            albumMenuTarget = null
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 12.dp)
+                                ) {
+                                    Icon(Icons.Outlined.PhotoLibrary, null, tint = colors.textPrimary, modifier = Modifier.size(20.dp))
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Text(
+                                        text = "Alterar capa do álbum",
+                                        color = colors.textPrimary,
+                                        fontSize = 15.sp
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { albumMenuTarget = null }) {
+                            Text("Fechar", color = colors.textSecondary)
+                        }
+                    }
+                )
+            }
+
+            val pickingCoverFor = coverPickerAlbum
+            if (pickingCoverFor != null) {
+                AlertDialog(
+                    onDismissRequest = { coverPickerAlbum = null },
+                    containerColor = colors.surfaceCard,
+                    shape = OneUIShapeMedium,
+                    title = {
+                        Text(
+                            text = "Capa: ${pickingCoverFor.name}",
+                            color = colors.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    text = {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 290.dp)
+                        ) {
+                            items(pickingCoverFor.items.take(36), key = { it.id }) { candidate ->
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(candidate.uri)
+                                        .size(180)
+                                        .allowRgb565(true)
+                                        .crossfade(false)
+                                        .build(),
+                                    contentDescription = candidate.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .aspectRatio(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            MediaRepository.setCustomAlbumCover(context, pickingCoverFor.id, candidate.uri.toString())
+                                            customAlbumsVersion++
+                                            coverPickerAlbum = null
+                                            Toast.makeText(context, "Capa do álbum atualizada!", Toast.LENGTH_SHORT).show()
+                                        }
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                MediaRepository.setCustomAlbumCover(context, pickingCoverFor.id, null)
+                                customAlbumsVersion++
+                                coverPickerAlbum = null
+                                Toast.makeText(context, "Capa restaurada para padrão", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Text("Padrão", color = colors.primaryBlue)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { coverPickerAlbum = null }) {
+                            Text("Cancelar", color = colors.textSecondary)
+                        }
+                    }
+                )
+            }
+
+            AnimatedVisibility(
+                visible = undoBanner != null,
+                enter = fadeIn(tween(200)) + slideInVertically { it / 2 },
+                exit = fadeOut(tween(180)) + slideOutVertically { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 86.dp, start = 16.dp, end = 16.dp)
+            ) {
+                val banner = undoBanner
+                if (banner != null) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = colors.surfaceElevated,
+                        shadowElevation = 10.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(0.6.dp, colors.floatingBorder, RoundedCornerShape(24.dp))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+                        ) {
+                            Text(
+                                text = banner.message,
+                                color = colors.textPrimary,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    val action = banner.onUndo
+                                    undoBanner = null
+                                    action()
+                                }
+                            ) {
+                                Text("Desfazer", color = colors.primaryBlue, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1763,13 +2204,26 @@ private fun MediaGridContent(
     selectionMode: Boolean,
     selectedIds: List<Long>,
     thumbnailBounds: MutableMap<Long, Rect>,
+    scrollToTopTrigger: Int = 0,
+    dropZoneBounds: Map<String, Rect>? = null,
+    onHoveredDropZoneChange: (String?) -> Unit = {},
+    onDropOnZone: (String) -> Unit = {},
+    onRequestAlbumsTab: (() -> Unit)? = null,
     onToggleSelect: (Long) -> Unit,
     onEnterSelection: (Long) -> Unit,
     onItemClick: (Int) -> Unit
 ) {
     val colors = LocalOneUIColors.current
+    val density = LocalDensity.current
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            runCatching { gridState.animateScrollToItem(0) }
+        }
+    }
+
     val indexById = remember(items) {
         items.mapIndexed { index, item -> item.id to index }.toMap()
     }
@@ -1826,6 +2280,9 @@ private fun MediaGridContent(
     val currentIndexById by rememberUpdatedState(indexById)
     val currentOnToggle by rememberUpdatedState(onToggleSelect)
     val currentOnEnter by rememberUpdatedState(onEnterSelection)
+    val currentDropZoneBounds by rememberUpdatedState(dropZoneBounds)
+    val currentOnHoveredDropChange by rememberUpdatedState(onHoveredDropZoneChange)
+    val currentOnDropOnZone by rememberUpdatedState(onDropOnZone)
     var boxRoot by remember { mutableStateOf(Offset.Zero) }
 
     fun hitTestItem(x: Float, y: Float): Long? {
@@ -1894,6 +2351,34 @@ private fun MediaGridContent(
         }
     }
 
+    // Índices para o Fast Scrubber na borda direita
+    val scrubberIndexData = remember(grouped) {
+        val offsets = ArrayList<Pair<Int, String>>(grouped.size)
+        var cursor = 0
+        for ((label, groupItems) in grouped) {
+            offsets.add(cursor to label)
+            cursor += 1 + groupItems.size
+        }
+        offsets to cursor.coerceAtLeast(1)
+    }
+    val groupOffsets = scrubberIndexData.first
+    val totalGridEntries = scrubberIndexData.second
+
+    var isScrubberDragging by remember { mutableStateOf(false) }
+    var scrubberFraction by remember { mutableFloatStateOf(0f) }
+    var scrubberActiveLabel by remember { mutableStateOf("") }
+    var showScrubber by remember { mutableStateOf(false) }
+    var trackHeightPx by remember { mutableFloatStateOf(1f) }
+
+    LaunchedEffect(gridState.isScrollInProgress, isScrubberDragging) {
+        if (gridState.isScrollInProgress || isScrubberDragging) {
+            showScrubber = true
+        } else {
+            delay(1300L)
+            showScrubber = false
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1933,7 +2418,6 @@ private fun MediaGridContent(
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
 
                     if (startSnake) {
-                        // Efeito cobra: fotos selecionadas seguem o dedo
                         val center = thumbnailBounds[hitId]?.center
                         snake.ranks.clear()
                         if (center != null) {
@@ -1951,7 +2435,6 @@ private fun MediaGridContent(
                             )
                         }
                     } else {
-                        // Seleção por arraste: seleciona tudo entre a foto inicial e a que está sob o dedo
                         if (!selectedIds.contains(hitId)) currentOnEnter(hitId)
                         dragSel.added.clear()
                         dragSel.anchorIdx = hitIdx
@@ -1964,17 +2447,30 @@ private fun MediaGridContent(
 
                     val edgePx = 88.dp.toPx()
                     val maxSpeed = 24f
+                    var lastHoveredZone: String? = null
                     try {
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
-                            val ch = event.changes.firstOrNull { it.id == pointerId }
-                            event.changes.forEach { it.consume() }
-                            if (ch == null || !ch.pressed) break
+                            val ch = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            ch.consume()
+                            if (!ch.pressed) break
                             curX = ch.position.x
                             curY = ch.position.y
                             if (startSnake) {
-                                snake.fingerX = boxRoot.x + curX
-                                snake.fingerY = boxRoot.y + curY
+                                val absX = boxRoot.x + curX
+                                val absY = boxRoot.y + curY
+                                snake.fingerX = absX
+                                snake.fingerY = absY
+                                val hitZone = currentDropZoneBounds?.entries?.firstOrNull { (_, rect) ->
+                                    rect.contains(Offset(absX, absY))
+                                }?.key
+                                if (hitZone != lastHoveredZone) {
+                                    lastHoveredZone = hitZone
+                                    currentOnHoveredDropChange(hitZone)
+                                    if (hitZone != null) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
                             } else {
                                 dragSel.lastX = curX
                                 dragSel.lastY = curY
@@ -1989,6 +2485,13 @@ private fun MediaGridContent(
                         }
                     } finally {
                         if (startSnake) {
+                            val droppedZone = lastHoveredZone
+                            lastHoveredZone = null
+                            currentOnHoveredDropChange(null)
+                            if (droppedZone != null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                currentOnDropOnZone(droppedZone)
+                            }
                             scope.launch {
                                 snake.progress.animateTo(
                                     0f,
@@ -2012,7 +2515,7 @@ private fun MediaGridContent(
                     try {
                         do {
                             val event = awaitPointerEvent()
-                            if (event.changes.count { it.pressed } >= 2) {
+                            if (!snake.active && event.changes.count { it.pressed } >= 2) {
                                 val zoom = event.calculateZoom()
                                 if (zoom != 1f) {
                                     releaseJob[0]?.cancel()
@@ -2020,9 +2523,11 @@ private fun MediaGridContent(
                                     val s = currentScale
                                     if (accum > 1.20f && s.ordinal > 0) {
                                         currentOnScaleChange(TimelineScale.entries[s.ordinal - 1])
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         accum = 1f
                                     } else if (accum < 0.82f && s.ordinal < TimelineScale.entries.lastIndex) {
                                         currentOnScaleChange(TimelineScale.entries[s.ordinal + 1])
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         accum = 1f
                                     }
                                     pinchVisual.floatValue = (1f + (accum - 1f) * 0.14f).coerceIn(0.90f, 1.10f)
@@ -2144,6 +2649,183 @@ private fun MediaGridContent(
                         modifier = Modifier.zIndex(snakeZ)
                     )
                 }
+            }
+        }
+
+        // Fast Scrubber lateral direita com pílula de data + háptico por grupo
+        if (items.size >= 18 && !snake.active) {
+            val thumbHeightPx = with(density) { 46.dp.toPx() }
+            val activeFrac = if (isScrubberDragging) {
+                scrubberFraction
+            } else {
+                (gridState.firstVisibleItemIndex.toFloat() / (totalGridEntries - 1).coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+            }
+            AnimatedVisibility(
+                visible = showScrubber || isScrubberDragging,
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(260)),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .padding(top = 56.dp, bottom = 118.dp, end = 4.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(34.dp)
+                        .onSizeChanged { trackHeightPx = it.height.toFloat().coerceAtLeast(1f) }
+                        .pointerInput(totalGridEntries, groupOffsets) {
+                            var dragY = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { start ->
+                                    isScrubberDragging = true
+                                    dragY = start.y
+                                    val usable = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+                                    val f = ((dragY - thumbHeightPx / 2f) / usable).coerceIn(0f, 1f)
+                                    scrubberFraction = f
+                                    val targetIdx = (f * (totalGridEntries - 1)).roundToInt().coerceIn(0, totalGridEntries - 1)
+                                    scrubberActiveLabel = groupOffsets.lastOrNull { it.first <= targetIdx }?.second
+                                        ?: groupOffsets.firstOrNull()?.second.orEmpty()
+                                    scope.launch { gridState.scrollToItem(targetIdx) }
+                                },
+                                onDragEnd = { isScrubberDragging = false },
+                                onDragCancel = { isScrubberDragging = false },
+                                onVerticalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    dragY += dragAmount
+                                    val usable = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+                                    val f = ((dragY - thumbHeightPx / 2f) / usable).coerceIn(0f, 1f)
+                                    scrubberFraction = f
+                                    val targetIdx = (f * (totalGridEntries - 1)).roundToInt().coerceIn(0, totalGridEntries - 1)
+                                    val newLabel = groupOffsets.lastOrNull { it.first <= targetIdx }?.second
+                                        ?: groupOffsets.firstOrNull()?.second.orEmpty()
+                                    if (newLabel.isNotEmpty() && newLabel != scrubberActiveLabel) {
+                                        scrubberActiveLabel = newLabel
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    scope.launch { gridState.scrollToItem(targetIdx) }
+                                }
+                            )
+                        }
+                ) {
+                    val thumbOffsetY = ((trackHeightPx - thumbHeightPx).coerceAtLeast(0f) * activeFrac).roundToInt()
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset { IntOffset(0, thumbOffsetY) }
+                    ) {
+                        if (isScrubberDragging && scrubberActiveLabel.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = colors.floatingPill,
+                                shadowElevation = 8.dp,
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 36.dp)
+                                    .border(0.6.dp, colors.floatingBorder, RoundedCornerShape(18.dp))
+                            ) {
+                                Text(
+                                    text = scrubberActiveLabel,
+                                    color = colors.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isScrubberDragging) colors.primaryBlue else colors.floatingPill,
+                            shadowElevation = 6.dp,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .width(22.dp)
+                                .height(46.dp)
+                                .border(0.6.dp, colors.floatingBorder, RoundedCornerShape(14.dp))
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(18.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(if (isScrubberDragging) Color.White else colors.textSecondary)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pílula de atalho no topo enquanto segura a cobra
+        AnimatedVisibility(
+            visible = snake.active,
+            enter = fadeIn(tween(180)) + slideInVertically { -it / 2 },
+            exit = fadeOut(tween(150)) + slideOutVertically { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = colors.floatingPill,
+                shadowElevation = 8.dp,
+                modifier = Modifier.border(0.6.dp, colors.floatingBorder, RoundedCornerShape(24.dp))
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        text = "Solte nos botões abaixo",
+                        color = colors.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (onRequestAlbumsTab != null) {
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Surface(
+                            onClick = onRequestAlbumsTab,
+                            shape = RoundedCornerShape(16.dp),
+                            color = colors.primaryBlue
+                        ) {
+                            Text(
+                                text = "Ir para Álbuns",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emblema numérico preso na cabeça da cobra
+        if (snake.active && selectedIds.isNotEmpty()) {
+            val badgeHalfW = with(density) { 16.dp.toPx() }
+            val badgeOffsetY = with(density) { 46.dp.toPx() }
+            Surface(
+                shape = CircleShape,
+                color = colors.primaryBlue,
+                shadowElevation = 6.dp,
+                modifier = Modifier.offset {
+                    snake.tick
+                    val lx = (snake.chainX[0] - boxRoot.x - badgeHalfW).roundToInt()
+                    val ly = (snake.chainY[0] - boxRoot.y - badgeOffsetY).roundToInt()
+                    IntOffset(lx, ly)
+                }
+            ) {
+                Text(
+                    text = "${selectedIds.size}",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                )
             }
         }
     }
@@ -2367,13 +3049,17 @@ private fun OneUIGridThumbnail(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AlbumsTabContent(
     albums: List<AlbumItem>,
     activeItems: List<MediaItem>,
     privateCount: Int,
     trashedCount: Int,
+    selectionMode: Boolean = false,
+    selectedCount: Int = 0,
     onAlbumClick: (AlbumItem) -> Unit,
+    onAlbumLongClick: (AlbumItem) -> Unit = {},
     onOpenFavorites: () -> Unit,
     onOpenVideos: () -> Unit,
     onOpenRecent: () -> Unit,
@@ -2403,6 +3089,34 @@ private fun AlbumsTabContent(
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize()
         ) {
+            if (selectionMode && selectedCount > 0) {
+                item(
+                    span = { GridItemSpan(3) },
+                    key = "albums_move_banner"
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = colors.primaryBlue.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(0.6.dp, colors.primaryBlue.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.DriveFileMove, null, tint = colors.primaryBlue, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Toque em um álbum para mover $selectedCount item(ns)",
+                                color = colors.textPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
             if (activeItems.isNotEmpty()) {
                 item(
                     span = { GridItemSpan(3) },
@@ -2473,7 +3187,10 @@ private fun AlbumsTabContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onAlbumClick(album) }
+                            .combinedClickable(
+                                onClick = { onAlbumClick(album) },
+                                onLongClick = { onAlbumLongClick(album) }
+                            )
                     ) {
                         Box(
                             modifier = Modifier
@@ -2522,6 +3239,25 @@ private fun AlbumsTabContent(
                                             contentDescription = null,
                                             tint = Color.White,
                                             modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (album.isPinned) {
+                                Surface(
+                                    color = Color(0xAA000000),
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .size(22.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PushPin,
+                                            contentDescription = "Fixado",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(12.dp)
                                         )
                                     }
                                 }
@@ -3229,10 +3965,13 @@ private fun SelectionMoreMenu(
     onMoveToAlbum: () -> Unit,
     onCopyToAlbum: () -> Unit,
     onCreateAlbumWithSelected: () -> Unit,
+    onPasteEdits: (List<MediaItem>) -> Unit = {},
+    onShareClean: (List<MediaItem>) -> Unit = {},
     onPlaySlideshow: (List<MediaItem>) -> Unit
 ) {
     val colors = LocalOneUIColors.current
     val hasSelection = selectedIds.isNotEmpty()
+    val hasCopiedRecipe = MediaRepository.copiedEditRecipe != null
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
@@ -3268,6 +4007,38 @@ private fun SelectionMoreMenu(
             }
         )
         DropdownMenuItem(
+            enabled = hasSelection && hasCopiedRecipe,
+            text = {
+                Text(
+                    "Colar edições em lote",
+                    color = if (hasSelection && hasCopiedRecipe) colors.textPrimary else colors.textSecondary,
+                    fontSize = 15.sp
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    Icons.Outlined.ContentPaste,
+                    null,
+                    tint = if (hasSelection && hasCopiedRecipe) colors.primaryBlue else colors.textSecondary
+                )
+            },
+            onClick = {
+                onDismiss()
+                val targets = sourceItems.filter { selectedIds.contains(it.id) }
+                onPasteEdits(targets)
+            }
+        )
+        DropdownMenuItem(
+            enabled = hasSelection,
+            text = { Text("Enviar sem EXIF", color = colors.textPrimary, fontSize = 15.sp) },
+            leadingIcon = { Icon(Icons.Outlined.LocationOff, null, tint = colors.primaryBlue) },
+            onClick = {
+                onDismiss()
+                val targets = sourceItems.filter { selectedIds.contains(it.id) }
+                onShareClean(targets)
+            }
+        )
+        DropdownMenuItem(
             enabled = hasSelection,
             text = { Text("Apresentação de slides", color = colors.textPrimary, fontSize = 15.sp) },
             leadingIcon = { Icon(Icons.Rounded.Slideshow, null, tint = colors.textPrimary) },
@@ -3297,6 +4068,8 @@ private fun SelectionBottomBar(
     selectedCount: Int,
     canCollage: Boolean,
     isPrivateRoute: Boolean = false,
+    dropZoneBounds: MutableMap<String, Rect>? = null,
+    hoveredDropZone: String? = null,
     onShare: () -> Unit,
     onMoveToAlbum: () -> Unit,
     onFavorite: () -> Unit,
@@ -3305,6 +4078,27 @@ private fun SelectionBottomBar(
     onDelete: () -> Unit
 ) {
     val colors = LocalOneUIColors.current
+    if (dropZoneBounds != null) {
+        DisposableEffect(dropZoneBounds) {
+            onDispose {
+                dropZoneBounds.remove("move")
+                dropZoneBounds.remove("favorite")
+                dropZoneBounds.remove("private")
+                dropZoneBounds.remove("delete")
+            }
+        }
+    }
+
+    fun dropZoneModifier(key: String): Modifier {
+        return if (dropZoneBounds != null) {
+            Modifier.onGloballyPositioned { coords ->
+                if (coords.isAttached) {
+                    dropZoneBounds[key] = Rect(coords.positionInRoot(), coords.size.toSize())
+                }
+            }
+        } else Modifier
+    }
+
     Surface(
         color = colors.bottomBar,
         modifier = Modifier.fillMaxWidth()
@@ -3333,16 +4127,18 @@ private fun SelectionBottomBar(
                     label = "Mover",
                     enabled = selectedCount > 0,
                     tint = colors.primaryBlue,
+                    isDropHovered = hoveredDropZone == "move",
                     onClick = onMoveToAlbum,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).then(dropZoneModifier("move"))
                 )
                 SelectionActionButton(
                     icon = Icons.Outlined.FavoriteBorder,
                     label = "Favoritar",
                     enabled = selectedCount > 0,
                     tint = colors.galleryRose,
+                    isDropHovered = hoveredDropZone == "favorite",
                     onClick = onFavorite,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).then(dropZoneModifier("favorite"))
                 )
                 SelectionActionButton(
                     icon = Icons.Rounded.Dashboard,
@@ -3357,16 +4153,18 @@ private fun SelectionBottomBar(
                     label = if (isPrivateRoute) "Abrir" else "Privado",
                     enabled = selectedCount > 0,
                     tint = colors.primaryBlue,
+                    isDropHovered = hoveredDropZone == "private",
                     onClick = onPrivate,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).then(dropZoneModifier("private"))
                 )
                 SelectionActionButton(
                     icon = Icons.Outlined.Delete,
                     label = "Excluir",
                     enabled = selectedCount > 0,
                     tint = colors.galleryRose,
+                    isDropHovered = hoveredDropZone == "delete",
                     onClick = onDelete,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).then(dropZoneModifier("delete"))
                 )
             }
         }
@@ -3422,14 +4220,25 @@ private fun SelectionActionButton(
     label: String,
     enabled: Boolean,
     tint: Color,
+    isDropHovered: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalOneUIColors.current
+    val hoverScale by animateFloatAsState(
+        targetValue = if (isDropHovered) 1.14f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
+        label = "drop_zone_scale"
+    )
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
+            .graphicsLayer {
+                scaleX = hoverScale
+                scaleY = hoverScale
+            }
             .clip(RoundedCornerShape(14.dp))
+            .background(if (isDropHovered) tint.copy(alpha = 0.16f) else Color.Transparent)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 6.dp)
     ) {
