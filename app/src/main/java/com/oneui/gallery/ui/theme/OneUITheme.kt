@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -62,6 +63,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -232,36 +234,44 @@ fun OneUICollapsingScaffold(
     var dragRubberPx by remember { mutableFloatStateOf(0f) }
     var isRubberDragging by remember { mutableStateOf(false) }
     var wasDraggedIntoRubber by remember { mutableStateOf(false) }
+    var releasedInPreFling by remember { mutableStateOf(false) }
+    var rubberJob by remember { mutableStateOf<Job?>(null) }
     val rubberBandAnim = remember { Animatable(0f) }
 
     fun releaseRubberBand(initialVelocity: Float = 0f) {
         val start = if (isRubberDragging) dragRubberPx else rubberBandAnim.value
-        isRubberDragging = false
-        dragRubberPx = 0f
+        rubberJob?.cancel()
         rawOverscrollPx = 0f
         if (abs(start) > 0.5f || abs(initialVelocity) > 260f) {
-            scope.launch {
+            rubberJob = scope.launch {
                 rubberBandAnim.snapTo(start)
+                isRubberDragging = false
+                dragRubberPx = 0f
                 val spec = if (abs(initialVelocity) > 260f) {
-                    spring<Float>(dampingRatio = 0.88f, stiffness = 210f)
+                    spring<Float>(dampingRatio = 0.90f, stiffness = 135f)
                 } else {
-                    spring<Float>(dampingRatio = 0.92f, stiffness = 240f)
+                    spring<Float>(dampingRatio = 0.95f, stiffness = 140f)
                 }
                 rubberBandAnim.animateTo(
                     targetValue = 0f,
-                    initialVelocity = initialVelocity.coerceIn(-1900f, 1900f),
+                    initialVelocity = initialVelocity.coerceIn(-1600f, 1600f),
                     animationSpec = spec
                 )
             }
+        } else {
+            isRubberDragging = false
+            dragRubberPx = 0f
         }
     }
 
     LaunchedEffect(title) {
+        rubberJob?.cancel()
         collapseOffsetPx = 0f
         rawOverscrollPx = 0f
         dragRubberPx = 0f
         isRubberDragging = false
         wasDraggedIntoRubber = false
+        releasedInPreFling = false
         rubberBandAnim.snapTo(0f)
     }
 
@@ -280,6 +290,8 @@ fun OneUICollapsingScaffold(
                         }
                     }
                     if ((activeOffset > 0f && delta < 0f) || (activeOffset < 0f && delta > 0f)) {
+                        rubberJob?.cancel()
+                        releasedInPreFling = false
                         val nextRaw = if (activeOffset > 0f) {
                             (activeOffset + delta).coerceAtLeast(0f)
                         } else {
@@ -323,6 +335,8 @@ fun OneUICollapsingScaffold(
                     val used = -(collapseOffsetPx - prev)
                     val remaining = delta - used
                     if (source == NestedScrollSource.Drag && remaining > 0.5f && collapseOffsetPx <= 0.5f) {
+                        rubberJob?.cancel()
+                        releasedInPreFling = false
                         if (abs(rawOverscrollPx) < 0.5f && abs(rubberBandAnim.value) > 0.5f) {
                             rawOverscrollPx = inverseIosRubberBand(rubberBandAnim.value, rubberDimensionPx)
                         }
@@ -339,6 +353,8 @@ fun OneUICollapsingScaffold(
                     val atTopPullDown = delta > 0f && collapseOffsetPx <= 0.5f
                     val atBottomPullUp = delta < 0f && collapseOffsetPx >= maxExpandPx - 0.5f
                     if (atTopPullDown || atBottomPullUp) {
+                        rubberJob?.cancel()
+                        releasedInPreFling = false
                         if (abs(rawOverscrollPx) < 0.5f && abs(rubberBandAnim.value) > 0.5f) {
                             rawOverscrollPx = inverseIosRubberBand(rubberBandAnim.value, rubberDimensionPx)
                         }
@@ -355,6 +371,7 @@ fun OneUICollapsingScaffold(
             override suspend fun onPreFling(available: Velocity): Velocity {
                 if (wasDraggedIntoRubber || isRubberDragging) {
                     wasDraggedIntoRubber = false
+                    releasedInPreFling = true
                     releaseRubberBand(initialVelocity = 0f)
                     return available
                 }
@@ -362,6 +379,10 @@ fun OneUICollapsingScaffold(
             }
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (releasedInPreFling) {
+                    releasedInPreFling = false
+                    return Velocity.Zero
+                }
                 val dragged = wasDraggedIntoRubber
                 wasDraggedIntoRubber = false
                 rawOverscrollPx = 0f
@@ -421,6 +442,8 @@ fun OneUICollapsingScaffold(
                                         collapseOffsetPx = (collapseOffsetPx - delta.y).coerceIn(0f, maxExpandPx)
                                         val unused = delta.y + (collapseOffsetPx - prev)
                                         if (abs(unused) > 0.2f) {
+                                            rubberJob?.cancel()
+                                            releasedInPreFling = false
                                             if (abs(rawOverscrollPx) < 0.5f && abs(rubberBandAnim.value) > 0.5f) {
                                                 rawOverscrollPx = inverseIosRubberBand(rubberBandAnim.value, rubberDimensionPx)
                                             }
@@ -452,6 +475,7 @@ fun OneUICollapsingScaffold(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(expandedHeightDp)
+                        .clipToBounds()
                         .padding(horizontal = 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -461,6 +485,7 @@ fun OneUICollapsingScaffold(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                         modifier = Modifier
+                            .wrapContentHeight(unbounded = true)
                             .alpha(expandedAlpha)
                             .graphicsLayer {
                                 val rb = if (isRubberDragging) dragRubberPx else rubberBandAnim.value
