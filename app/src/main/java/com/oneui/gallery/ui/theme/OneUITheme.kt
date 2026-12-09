@@ -530,10 +530,11 @@ fun OneUICollapsingScaffold(
                             verticalArrangement = Arrangement.Center,
                             modifier = Modifier
                                 .wrapContentHeight(unbounded = true)
-                                .alpha(expandedAlpha)
                                 .graphicsLayer {
                                     val rb = if (isRubberDragging) dragRubberPx else rubberBandAnim.value
                                     val extraScale = (rb / rubberDimensionPx).coerceIn(0f, 0.08f) * 0.55f
+                                    alpha = expandedAlpha
+                                    clip = false
                                     scaleX = titleScale + extraScale
                                     scaleY = titleScale + extraScale
                                     translationY = if (rb > 0f) rb * 0.35f else 0f

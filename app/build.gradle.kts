@@ -11,8 +11,8 @@ android {
         applicationId = "com.oneui.galeria"
         minSdk = 23
         targetSdk = 34
-        versionCode = 26
-        versionName = "2.0.3"
+        versionCode = 27
+        versionName = "2.0.4"
 
         vectorDrawables {
             useSupportLibrary = true
