@@ -519,53 +519,54 @@ fun OneUICollapsingScaffold(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(expandedHeightDp)
-                        .then(if (collapseFraction > 0.01f) Modifier.clipToBounds() else Modifier)
                         .padding(horizontal = 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    val expandedAlpha = (1f - collapseFraction * 1.45f).coerceIn(0f, 1f)
+                    val expandedAlpha = (1f - collapseFraction * 2.25f).coerceIn(0f, 1f)
                     val titleScale = 1f - collapseFraction * 0.12f
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier
-                            .wrapContentHeight(unbounded = true)
-                            .alpha(expandedAlpha)
-                            .graphicsLayer {
-                                val rb = if (isRubberDragging) dragRubberPx else rubberBandAnim.value
-                                val extraScale = (rb / rubberDimensionPx).coerceIn(0f, 0.08f) * 0.55f
-                                scaleX = titleScale + extraScale
-                                scaleY = titleScale + extraScale
-                                translationY = if (rb > 0f) rb * 0.35f else 0f
-                            }
-                    ) {
-                        Text(
-                            text = title,
-                            fontSize = 34.sp,
-                            fontWeight = FontWeight.Light,
-                            letterSpacing = (-0.5).sp,
-                            color = colors.textPrimary,
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (!subtitle.isNullOrBlank()) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = colors.surfaceCard,
-                                border = BorderStroke(0.6.dp, colors.divider)
-                            ) {
-                                Text(
-                                    text = subtitle,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = colors.textSecondary,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                                )
+                    if (expandedAlpha > 0.005f) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .wrapContentHeight(unbounded = true)
+                                .alpha(expandedAlpha)
+                                .graphicsLayer {
+                                    val rb = if (isRubberDragging) dragRubberPx else rubberBandAnim.value
+                                    val extraScale = (rb / rubberDimensionPx).coerceIn(0f, 0.08f) * 0.55f
+                                    scaleX = titleScale + extraScale
+                                    scaleY = titleScale + extraScale
+                                    translationY = if (rb > 0f) rb * 0.35f else 0f
+                                }
+                        ) {
+                            Text(
+                                text = title,
+                                fontSize = 34.sp,
+                                fontWeight = FontWeight.Light,
+                                letterSpacing = (-0.5).sp,
+                                color = colors.textPrimary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!subtitle.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = colors.surfaceCard,
+                                    border = BorderStroke(0.6.dp, colors.divider)
+                                ) {
+                                    Text(
+                                        text = subtitle,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textSecondary,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -587,7 +588,7 @@ fun OneUICollapsingScaffold(
                 if (navigationIcon != null) {
                     navigationIcon()
                 }
-                val collapsedTitleAlpha = ((collapseFraction - 0.35f) * 1.54f).coerceIn(0f, 1f)
+                val collapsedTitleAlpha = ((collapseFraction - 0.42f) * 1.9f).coerceIn(0f, 1f)
                 Text(
                     text = title,
                     fontSize = 21.sp,
