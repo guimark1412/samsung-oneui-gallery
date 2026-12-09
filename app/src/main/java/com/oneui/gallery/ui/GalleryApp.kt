@@ -187,6 +187,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.oneui.gallery.data.MediaRepository
@@ -537,7 +540,31 @@ fun GalleryApp() {
                 customCovers = MediaRepository.getCustomAlbumCovers(context)
             )
         }
-        val stories = remember(activeItems) { MediaRepository.buildStories(activeItems) }
+        var storiesVersion by remember { mutableIntStateOf(0) }
+        var storyToSaveItems by remember { mutableStateOf<List<MediaItem>?>(null) }
+        var storyTitleInput by remember { mutableStateOf("") }
+        var storyDeleteTarget by remember { mutableStateOf<StoryItem?>(null) }
+        val stories = remember(activeItems, storiesVersion) { MediaRepository.buildStories(activeItems, context) }
+
+        val lifecycleOwner = context as? LifecycleOwner
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE) {
+                    if (collectionRoute is CollectionRoute.Private) {
+                        viewerRequest = null
+                        editingItem = null
+                        selectionMode = false
+                        selectedIds.clear()
+                        collectionRoute = null
+                    }
+                    if (showPinDialogMode == "unlock_private") {
+                        showPinDialogMode = null
+                    }
+                }
+            }
+            lifecycleOwner?.lifecycle?.addObserver(observer)
+            onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+        }
 
         fun openPinFallback() {
             pinInput = ""
@@ -584,6 +611,7 @@ fun GalleryApp() {
             showPinDialogMode = "change_pin"
         }
 
+        val searchMonthYearFmt = remember { SimpleDateFormat("MMMM yyyy", Locale("pt", "BR")) }
         val displayedPictures = remember(activeItems, searchQuery, hideScreenshots) {
             val base = if (hideScreenshots && !searchQuery.contains("screenshot", ignoreCase = true) && !searchQuery.contains("captura", ignoreCase = true)) {
                 activeItems.filterNot {
@@ -597,7 +625,15 @@ fun GalleryApp() {
             else base.filter {
                 it.name.contains(searchQuery, ignoreCase = true) ||
                     it.bucketName.contains(searchQuery, ignoreCase = true) ||
-                    (searchQuery.equals("Favoritos", ignoreCase = true) && it.isFavorite)
+                    it.dateGroupLabel.contains(searchQuery, ignoreCase = true) ||
+                    (it.dateTaken > 0L && searchMonthYearFmt.format(Date(it.dateTaken)).contains(searchQuery, ignoreCase = true)) ||
+                    (searchQuery.equals("Favoritos", ignoreCase = true) && it.isFavorite) ||
+                    ((searchQuery.equals("Vídeos", ignoreCase = true) || searchQuery.equals("Videos", ignoreCase = true)) && it.isVideo) ||
+                    (searchQuery.equals("Editadas", ignoreCase = true) && (
+                        it.bucketName.contains("Galeria Editadas", ignoreCase = true) ||
+                            it.name.startsWith("Editada_", ignoreCase = true) ||
+                            it.name.startsWith("QuickCrop_", ignoreCase = true)
+                        ))
             }
         }
 
@@ -606,9 +642,12 @@ fun GalleryApp() {
                 activeStory != null || collectionRoute != null || selectionMode || showSearch ||
                 showPinDialogMode != null || pendingTrashItems != null ||
                 pendingPermanentDeleteItems != null || albumActionMode != null || showCreateAlbumDialog ||
-                albumMenuTarget != null || coverPickerAlbum != null
+                albumMenuTarget != null || coverPickerAlbum != null || storyToSaveItems != null ||
+                storyDeleteTarget != null
         ) {
             when {
+                storyDeleteTarget != null -> storyDeleteTarget = null
+                storyToSaveItems != null -> storyToSaveItems = null
                 coverPickerAlbum != null -> coverPickerAlbum = null
                 albumMenuTarget != null -> albumMenuTarget = null
                 showCreateAlbumDialog -> showCreateAlbumDialog = false
@@ -715,12 +754,16 @@ fun GalleryApp() {
                 )
             }
 
+            val trashDaysMap = remember(trashedItems, isTrashRoute) {
+                if (isTrashRoute) MediaRepository.getTrashDaysRemainingMap(context) else null
+            }
+
             OneUICollapsingScaffold(
                 title = if (selectionMode) "${selectedIds.size} selecionado(s)" else routeTitle,
-                subtitle = if (selectionMode) {
-                    "Toque para marcar ou desmarcar"
-                } else {
-                    "${routeItems.size} ${if (routeItems.size == 1) "item" else "itens"}"
+                subtitle = when {
+                    selectionMode -> "Toque para marcar ou desmarcar"
+                    isTrashRoute -> "${routeItems.size} ${if (routeItems.size == 1) "item" else "itens"} • Auto-exclusão em 30d"
+                    else -> "${routeItems.size} ${if (routeItems.size == 1) "item" else "itens"}"
                 },
                 navigationIcon = {
                     if (selectionMode) {
@@ -912,6 +955,7 @@ fun GalleryApp() {
                         selectionMode = selectionMode,
                         selectedIds = selectedIds,
                         thumbnailBounds = thumbnailBounds,
+                        trashDaysMap = trashDaysMap,
                         dropZoneBounds = if (!isTrashRoute) dropZoneBounds else null,
                         onHoveredDropZoneChange = { hoveredDropZone = it },
                         onDropOnZone = { zone ->
@@ -1174,7 +1218,7 @@ fun GalleryApp() {
                                 .padding(horizontal = 16.dp, vertical = 4.dp)
                         )
                         // One UI 8 Smart Search Chips
-                        val smartQueries = listOf("Câmera", "Viagem", "Screenshots", "Downloads", "Favoritos")
+                        val smartQueries = listOf("Câmera", "Viagem", "Vídeos", "Editadas", "Screenshots", "Downloads", "Favoritos")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1379,7 +1423,8 @@ fun GalleryApp() {
                 GalleryTab.STORIES -> {
                     StoriesTabContent(
                         stories = stories,
-                        onPlayStory = { story -> activeStory = story }
+                        onPlayStory = { story -> activeStory = story },
+                        onDeleteCustomStory = { story -> storyDeleteTarget = story }
                     )
                 }
 
@@ -1892,9 +1937,98 @@ fun GalleryApp() {
                 if (story != null) {
                     StoryPlayerOverlay(
                         story = story,
+                        canSave = story.id.startsWith("selection_story_"),
+                        onSaveStory = {
+                            activeStory = null
+                            storyTitleInput = ""
+                            storyToSaveItems = story.items
+                        },
                         onClose = { activeStory = null }
                     )
                 }
+            }
+
+            val savingStoryItems = storyToSaveItems
+            if (savingStoryItems != null) {
+                AlertDialog(
+                    onDismissRequest = { storyToSaveItems = null },
+                    containerColor = colors.surfaceCard,
+                    shape = OneUIShapeMedium,
+                    title = {
+                        Text("Salvar na aba Histórias", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                    },
+                    text = {
+                        OutlinedTextField(
+                            value = storyTitleInput,
+                            onValueChange = { storyTitleInput = it },
+                            singleLine = true,
+                            label = { Text("Nome da história") },
+                            placeholder = { Text("Ex.: Fim de semana, Família...") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                val saved = MediaRepository.saveCustomStory(
+                                    context = context,
+                                    title = storyTitleInput,
+                                    mediaIds = savingStoryItems.map { it.id }
+                                )
+                                storyToSaveItems = null
+                                selectionMode = false
+                                selectedIds.clear()
+                                if (saved != null) {
+                                    storiesVersion++
+                                    currentTab = GalleryTab.STORIES
+                                    Toast.makeText(context, "História \"${saved.title}\" salva!", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        ) {
+                            Text("Salvar", color = colors.primaryBlue, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { storyToSaveItems = null }) {
+                            Text("Cancelar", color = colors.textSecondary)
+                        }
+                    }
+                )
+            }
+
+            val deletingStory = storyDeleteTarget
+            if (deletingStory != null) {
+                AlertDialog(
+                    onDismissRequest = { storyDeleteTarget = null },
+                    containerColor = colors.surfaceCard,
+                    shape = OneUIShapeMedium,
+                    title = {
+                        Text("Remover história salva?", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                    },
+                    text = {
+                        Text(
+                            "A história \"${deletingStory.title}\" será removida da aba Histórias, sem apagar suas fotos.",
+                            color = colors.textSecondary
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                MediaRepository.deleteCustomStory(context, deletingStory.id)
+                                storiesVersion++
+                                storyDeleteTarget = null
+                                Toast.makeText(context, "História removida", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Text("Remover", color = colors.galleryRose, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { storyDeleteTarget = null }) {
+                            Text("Cancelar", color = colors.textSecondary)
+                        }
+                    }
+                )
             }
 
             val targetAlbumMenu = albumMenuTarget
@@ -2198,6 +2332,7 @@ private fun MediaGridContent(
     selectionMode: Boolean,
     selectedIds: List<Long>,
     thumbnailBounds: MutableMap<Long, Rect>,
+    trashDaysMap: Map<Long, Int>? = null,
     scrollToTopTrigger: Int = 0,
     dropZoneBounds: Map<String, Rect>? = null,
     onHoveredDropZoneChange: (String?) -> Unit = {},
@@ -2635,6 +2770,7 @@ private fun MediaGridContent(
                         pinchScale = pinchScaleProvider,
                         snake = snake,
                         thumbnailBounds = thumbnailBounds,
+                        trashDaysLeft = trashDaysMap?.get(media.id),
                         onClick = {
                             if (selectionMode) onToggleSelect(media.id)
                             else onItemClick(indexById[media.id] ?: 0)
@@ -2838,6 +2974,7 @@ private fun OneUIGridThumbnail(
     pinchScale: () -> Float,
     snake: SnakeState,
     thumbnailBounds: MutableMap<Long, Rect>,
+    trashDaysLeft: Int? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -3006,6 +3143,24 @@ private fun OneUIGridThumbnail(
                         contentDescription = null,
                         tint = Color.White,
                         modifier = Modifier.padding(2.dp).size(12.dp)
+                    )
+                }
+            }
+
+            if (trashDaysLeft != null) {
+                Surface(
+                    color = Color(0xB3000000),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                ) {
+                    Text(
+                        text = "${trashDaysLeft}d",
+                        color = if (trashDaysLeft <= 5) colors.galleryRose else Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                     )
                 }
             }
@@ -3357,13 +3512,16 @@ private fun OneUI8StackedCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StoriesTabContent(
     stories: List<StoryItem>,
-    onPlayStory: (StoryItem) -> Unit
+    onPlayStory: (StoryItem) -> Unit,
+    onDeleteCustomStory: (StoryItem) -> Unit = {}
 ) {
     val context = LocalContext.current
     val colors = LocalOneUIColors.current
+    val haptic = LocalHapticFeedback.current
 
     if (stories.isEmpty()) {
         EmptyStateCard(
@@ -3382,13 +3540,22 @@ private fun StoriesTabContent(
         modifier = Modifier.fillMaxSize()
     ) {
         items(stories, key = { it.id }) { story ->
+            val isSavedCustom = story.id.startsWith("custom_story_")
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(230.dp)
                     .clip(OneUIShapeLarge)
                     .background(colors.surfaceCard)
-                    .clickable { onPlayStory(story) }
+                    .combinedClickable(
+                        onClick = { onPlayStory(story) },
+                        onLongClick = {
+                            if (isSavedCustom) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onDeleteCustomStory(story)
+                            }
+                        }
+                    )
             ) {
                 AsyncImage(
                     model = ImageRequest.Builder(context)
@@ -3409,6 +3576,23 @@ private fun StoriesTabContent(
                             )
                         )
                 )
+                if (isSavedCustom) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.primaryBlue.copy(alpha = 0.88f),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = "Salva",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -3456,9 +3640,12 @@ private fun StoriesTabContent(
 @Composable
 private fun StoryPlayerOverlay(
     story: StoryItem,
+    canSave: Boolean = false,
+    onSaveStory: () -> Unit = {},
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
+    val colors = LocalOneUIColors.current
     var currentIndex by remember(story.id) { mutableIntStateOf(0) }
     var progress by remember(story.id, currentIndex) { mutableFloatStateOf(0f) }
     val kenBurnsScale = remember(story.id, currentIndex) { Animatable(1.0f) }
@@ -3551,12 +3738,14 @@ private fun StoryPlayerOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = story.title,
                         color = Color.White,
                         fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "${currentIndex + 1} de ${story.items.size}",
@@ -3564,8 +3753,26 @@ private fun StoryPlayerOverlay(
                         fontSize = 12.sp
                     )
                 }
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Outlined.Close, contentDescription = "Fechar", tint = Color.White)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (canSave) {
+                        Surface(
+                            onClick = onSaveStory,
+                            shape = RoundedCornerShape(18.dp),
+                            color = colors.primaryBlue.copy(alpha = 0.88f),
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            Text(
+                                text = "Salvar",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Fechar", tint = Color.White)
+                    }
                 }
             }
         }

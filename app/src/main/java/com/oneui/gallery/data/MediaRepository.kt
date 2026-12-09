@@ -60,6 +60,9 @@ object MediaRepository {
     private const val KEY_PINNED_ALBUMS = "pinned_album_ids"
     private const val KEY_ALBUM_COVERS = "custom_album_covers"
     private const val KEY_NAME_OVERRIDES = "name_overrides"
+    private const val KEY_TRASH_TIMESTAMPS = "trash_timestamps"
+    private const val KEY_CUSTOM_STORIES = "custom_stories"
+    private const val TRASH_RETENTION_DAYS = 30L
 
     var copiedEditRecipe: EditRecipe? = null
 
@@ -210,14 +213,88 @@ object MediaRepository {
 
     fun moveToTrash(context: Context, ids: List<Long>) {
         val trashed = getIdSet(context, KEY_TRASHED)
-        ids.forEach { trashed.add(it.toString()) }
+        val tsRaw = getIdSet(context, KEY_TRASH_TIMESTAMPS)
+        val existingIds = tsRaw.mapNotNull { it.substringBefore('|').toLongOrNull() }.toSet()
+        val now = System.currentTimeMillis()
+        ids.forEach { id ->
+            trashed.add(id.toString())
+            if (id !in existingIds) {
+                tsRaw.add("$id|$now")
+            }
+        }
         saveIdSet(context, KEY_TRASHED, trashed)
+        saveIdSet(context, KEY_TRASH_TIMESTAMPS, tsRaw)
     }
 
     fun restoreFromTrash(context: Context, ids: List<Long>) {
         val trashed = getIdSet(context, KEY_TRASHED)
+        val idStrSet = ids.map { it.toString() }.toSet()
         ids.forEach { trashed.remove(it.toString()) }
+        val tsRaw = getIdSet(context, KEY_TRASH_TIMESTAMPS)
+            .filterNot { entry -> entry.substringBefore('|') in idStrSet }
+            .toMutableSet()
         saveIdSet(context, KEY_TRASHED, trashed)
+        saveIdSet(context, KEY_TRASH_TIMESTAMPS, tsRaw)
+    }
+
+    fun getTrashDaysRemainingMap(context: Context): Map<Long, Int> {
+        val raw = getIdSet(context, KEY_TRASH_TIMESTAMPS)
+        val now = System.currentTimeMillis()
+        val map = mutableMapOf<Long, Int>()
+        raw.forEach { entry ->
+            val parts = entry.split('|', limit = 2)
+            val id = parts.getOrNull(0)?.toLongOrNull() ?: return@forEach
+            val ts = parts.getOrNull(1)?.toLongOrNull() ?: now
+            val elapsedDays = ((now - ts).coerceAtLeast(0L) / 86_400_000L).toInt()
+            map[id] = (TRASH_RETENTION_DAYS.toInt() - elapsedDays).coerceIn(0, TRASH_RETENTION_DAYS.toInt())
+        }
+        return map
+    }
+
+    fun purgeExpiredTrash(context: Context): Int {
+        val trashed = getIdSet(context, KEY_TRASHED)
+        val raw = getIdSet(context, KEY_TRASH_TIMESTAMPS)
+        val now = System.currentTimeMillis()
+        val cutoffMs = TRASH_RETENTION_DAYS * 86_400_000L
+        val expiredIds = mutableSetOf<String>()
+        raw.forEach { entry ->
+            val parts = entry.split('|', limit = 2)
+            val idStr = parts.getOrNull(0) ?: return@forEach
+            val ts = parts.getOrNull(1)?.toLongOrNull() ?: return@forEach
+            if (now - ts >= cutoffMs) {
+                expiredIds.add(idStr)
+            }
+        }
+        if (expiredIds.isEmpty()) return 0
+        trashed.removeAll(expiredIds)
+        val remainingTs = raw.filterNot { it.substringBefore('|') in expiredIds }.toMutableSet()
+        saveIdSet(context, KEY_TRASHED, trashed)
+        saveIdSet(context, KEY_TRASH_TIMESTAMPS, remainingTs)
+        return expiredIds.size
+    }
+
+    fun saveCustomStory(context: Context, title: String, mediaIds: List<Long>): StoryItem? {
+        val cleanTitle = title.replace("|", " ").trim().ifBlank { "Minha História" }
+        val distinctIds = mediaIds.distinct()
+        if (distinctIds.isEmpty()) return null
+        val id = "custom_story_${System.currentTimeMillis()}"
+        val set = getIdSet(context, KEY_CUSTOM_STORIES)
+        set.add("$id|$cleanTitle|${distinctIds.joinToString(",")}")
+        saveIdSet(context, KEY_CUSTOM_STORIES, set)
+        return StoryItem(
+            id = id,
+            title = cleanTitle,
+            subtitle = "Salva • ${distinctIds.size} fotos",
+            coverUri = Uri.EMPTY,
+            items = emptyList()
+        )
+    }
+
+    fun deleteCustomStory(context: Context, storyId: String) {
+        val set = getIdSet(context, KEY_CUSTOM_STORIES)
+            .filterNot { it.startsWith("$storyId|") }
+            .toMutableSet()
+        saveIdSet(context, KEY_CUSTOM_STORIES, set)
     }
 
     fun moveToPrivate(context: Context, ids: List<Long>) {
@@ -503,6 +580,7 @@ object MediaRepository {
     }
 
     suspend fun loadMedia(context: Context): List<MediaItem> = withContext(Dispatchers.IO) {
+        purgeExpiredTrash(context)
         val favs = getIdSet(context, KEY_FAVORITES)
         val trashed = getIdSet(context, KEY_TRASHED)
         val privates = getIdSet(context, KEY_PRIVATE)
@@ -713,10 +791,35 @@ object MediaRepository {
         )
     }
 
-    fun buildStories(activeItems: List<MediaItem>): List<StoryItem> {
+    fun buildStories(activeItems: List<MediaItem>, context: Context? = null): List<StoryItem> {
         val photos = activeItems.filter { !it.isVideo }
         if (photos.isEmpty()) return emptyList()
         val stories = mutableListOf<StoryItem>()
+
+        if (context != null) {
+            val byId = activeItems.associateBy { it.id }
+            val savedRaw = getIdSet(context, KEY_CUSTOM_STORIES)
+            savedRaw.sortedDescending().forEach { entry ->
+                val parts = entry.split('|', limit = 3)
+                if (parts.size == 3) {
+                    val sid = parts[0]
+                    val title = parts[1]
+                    val ids = parts[2].split(',').mapNotNull { it.toLongOrNull() }
+                    val resolved = ids.mapNotNull { byId[it] }
+                    if (resolved.isNotEmpty()) {
+                        stories.add(
+                            StoryItem(
+                                id = sid,
+                                title = title,
+                                subtitle = "Salva • ${resolved.size} ${if (resolved.size == 1) "item" else "itens"}",
+                                coverUri = resolved.first().uri,
+                                items = resolved
+                            )
+                        )
+                    }
+                }
+            }
+        }
 
         val recent = photos.take(8)
         if (recent.isNotEmpty()) {
