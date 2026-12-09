@@ -42,6 +42,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -970,6 +971,7 @@ fun GalleryApp() {
         OneUICollapsingScaffold(
             title = tabTitle,
             subtitle = if (selectionMode) "Toque para marcar ou desmarcar" else tabSubtitle,
+            onTitleLongClick = if (!selectionMode) ({ openPrivateAlbum() }) else null,
             navigationIcon = if (selectionMode) {
                 {
                     IconButton(onClick = {
@@ -1122,14 +1124,6 @@ fun GalleryApp() {
                                         }
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("Álbum Privado (PIN)", color = colors.textPrimary, fontSize = 15.sp) },
-                                    leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = colors.primaryBlue) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        openPrivateAlbum()
-                                    }
-                                )
                                 DropdownMenuItem(
                                     text = {
                                         Text(
@@ -3159,16 +3153,6 @@ private fun AlbumsTabContent(
                         }
                         item {
                             OneUI8StackedCard(
-                                title = "Privado",
-                                count = privateCount,
-                                coverUri = null,
-                                icon = Icons.Rounded.Lock,
-                                accent = colors.primaryBlue,
-                                onClick = onOpenPrivate
-                            )
-                        }
-                        item {
-                            OneUI8StackedCard(
                                 title = "Lixeira",
                                 count = trashedCount,
                                 coverUri = null,
@@ -3588,6 +3572,7 @@ private fun StoryPlayerOverlay(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MenuTabContent(
     favoritesCount: Int,
@@ -3606,6 +3591,7 @@ private fun MenuTabContent(
 ) {
     val context = LocalContext.current
     val colors = LocalOneUIColors.current
+    val haptic = LocalHapticFeedback.current
 
     LazyColumn(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 110.dp),
@@ -3637,22 +3623,6 @@ private fun MenuTabContent(
                         title = "Recentes",
                         trailingValue = "$recentCount",
                         onClick = onOpenRecent
-                    )
-                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(horizontal = 20.dp))
-                    OneUIMenuRow(
-                        icon = Icons.Rounded.Lock,
-                        iconTint = colors.primaryBlue,
-                        title = "Álbum Privado (PIN)",
-                        trailingValue = "$privateCount",
-                        onClick = onOpenPrivate
-                    )
-                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(horizontal = 20.dp))
-                    OneUIMenuRow(
-                        icon = Icons.Outlined.Lock,
-                        iconTint = colors.textSecondary,
-                        title = "Alterar PIN do Álbum Privado",
-                        trailingValue = "••••",
-                        onClick = onChangePrivatePin
                     )
                     HorizontalDivider(color = colors.divider, modifier = Modifier.padding(horizontal = 20.dp))
                     OneUIMenuRow(
@@ -3710,7 +3680,17 @@ private fun MenuTabContent(
         }
 
         item {
-            OneUISectionCard {
+            OneUISectionCard(
+                modifier = Modifier.combinedClickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onOpenPrivate()
+                    }
+                )
+            ) {
                 Column(modifier = Modifier.padding(20.dp)) {
                     Text(
                         text = "Galeria One UI",
@@ -3720,7 +3700,7 @@ private fun MenuTabContent(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Uma galeria alternativa moderna, leve e fluida inspirada na Samsung One UI — com navegação em pinça suave (Dia, Semana, Mês e Ano), Editor completo com recorte interativo, Estúdio de Colagens e Álbum Privado protegido por PIN.",
+                        text = "Uma galeria alternativa moderna, leve e fluida inspirada na Samsung One UI — com navegação em pinça suave (Dia, Semana, Mês e Ano), Editor completo com recorte interativo e Estúdio de Colagens.",
                         color = colors.textSecondary,
                         fontSize = 13.sp,
                         lineHeight = 19.sp

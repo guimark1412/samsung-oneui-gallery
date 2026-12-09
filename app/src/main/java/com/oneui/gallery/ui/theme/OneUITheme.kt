@@ -8,8 +8,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +49,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -55,6 +58,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -214,6 +218,7 @@ private fun inverseIosRubberBand(rubberOffset: Float, dimension: Float, coeff: F
 fun OneUICollapsingScaffold(
     title: String,
     subtitle: String? = null,
+    onTitleLongClick: (() -> Unit)? = null,
     navigationIcon: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     headerExtra: (@Composable () -> Unit)? = null,
@@ -222,6 +227,7 @@ fun OneUICollapsingScaffold(
 ) {
     val colors = LocalOneUIColors.current
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val maxExpandPx = with(density) { 158.dp.toPx() }
     val rubberDimensionPx = with(density) { 115.dp.toPx() }
@@ -548,7 +554,18 @@ fun OneUICollapsingScaffold(
                                 color = colors.textPrimary,
                                 textAlign = TextAlign.Center,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = if (onTitleLongClick != null) {
+                                    Modifier.combinedClickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = {},
+                                        onLongClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onTitleLongClick()
+                                        }
+                                    )
+                                } else Modifier
                             )
                             if (!subtitle.isNullOrBlank()) {
                                 Spacer(modifier = Modifier.height(6.dp))
@@ -601,6 +618,19 @@ fun OneUICollapsingScaffold(
                         .weight(1f)
                         .padding(start = if (navigationIcon != null) 4.dp else 12.dp)
                         .alpha(collapsedTitleAlpha)
+                        .then(
+                            if (onTitleLongClick != null) {
+                                Modifier.combinedClickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {},
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onTitleLongClick()
+                                    }
+                                )
+                            } else Modifier
+                        )
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
