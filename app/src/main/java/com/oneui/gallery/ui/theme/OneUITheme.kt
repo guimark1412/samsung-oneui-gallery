@@ -189,7 +189,7 @@ fun OneUITheme(
  * Apple UIScrollView rubber-band curve:
  * result = (1 - (1 / ((x * c / d) + 1))) * d
  */
-private fun iosRubberBand(offset: Float, dimension: Float, coeff: Float = 0.55f): Float {
+private fun iosRubberBand(offset: Float, dimension: Float, coeff: Float = 0.45f): Float {
     val x = abs(offset)
     if (x < 0.01f || dimension <= 1f) return 0f
     val result = (1f - (1f / ((x * coeff / dimension) + 1f))) * dimension
@@ -199,7 +199,7 @@ private fun iosRubberBand(offset: Float, dimension: Float, coeff: Float = 0.55f)
 /**
  * Inverse of iosRubberBand so reversing drag direction shrinks smoothly 1:1 from stretched state.
  */
-private fun inverseIosRubberBand(rubberOffset: Float, dimension: Float, coeff: Float = 0.55f): Float {
+private fun inverseIosRubberBand(rubberOffset: Float, dimension: Float, coeff: Float = 0.45f): Float {
     val y = abs(rubberOffset).coerceAtMost(dimension * 0.96f)
     if (y < 0.01f || dimension <= 1f) return 0f
     val raw = dimension * y / (coeff * (dimension - y))
@@ -222,12 +222,9 @@ fun OneUICollapsingScaffold(
 ) {
     val colors = LocalOneUIColors.current
     val density = LocalDensity.current
-    val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
     val maxExpandPx = with(density) { 158.dp.toPx() }
-    val rubberDimensionPx = with(density) {
-        (configuration.screenHeightDp * 0.52f).dp.toPx().coerceAtLeast(360f)
-    }
+    val rubberDimensionPx = with(density) { 115.dp.toPx() }
 
     var collapseOffsetPx by remember { mutableFloatStateOf(0f) }
     var rawOverscrollPx by remember { mutableFloatStateOf(0f) }
@@ -278,7 +275,8 @@ fun OneUICollapsingScaffold(
     val nestedScrollConnection = remember(maxExpandPx, rubberDimensionPx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                val delta = available.y
+                var delta = available.y
+                var consumedY = 0f
                 val currentRubber = if (isRubberDragging) dragRubberPx else rubberBandAnim.value
                 // 1. Se estava esticado (ou voltando do bounce) e o dedo reverteu o sentido, recolhe suavemente 1:1
                 if (source == NestedScrollSource.Drag && (abs(rawOverscrollPx) > 0.5f || abs(currentRubber) > 0.5f)) {
@@ -297,6 +295,7 @@ fun OneUICollapsingScaffold(
                         } else {
                             (activeOffset + delta).coerceAtMost(0f)
                         }
+                        val used = nextRaw - activeOffset
                         rawOverscrollPx = nextRaw
                         if (abs(nextRaw) <= 0.5f) {
                             rawOverscrollPx = 0f
@@ -306,20 +305,22 @@ fun OneUICollapsingScaffold(
                             if (abs(rubberBandAnim.value) > 0.01f) {
                                 scope.launch { rubberBandAnim.snapTo(0f) }
                             }
+                            consumedY += used
+                            delta -= used
                         } else {
                             isRubberDragging = true
                             dragRubberPx = iosRubberBand(nextRaw, rubberDimensionPx)
+                            return Offset(0f, used)
                         }
-                        return Offset(0f, nextRaw - activeOffset)
                     }
                 }
                 // 2. Recolhe o cabeçalho One UI antes de rolar a lista para baixo
                 if (delta < 0f && collapseOffsetPx < maxExpandPx) {
                     val prev = collapseOffsetPx
                     collapseOffsetPx = (collapseOffsetPx - delta).coerceIn(0f, maxExpandPx)
-                    return Offset(0f, -(collapseOffsetPx - prev))
+                    consumedY += -(collapseOffsetPx - prev)
                 }
-                return Offset.Zero
+                return if (consumedY != 0f) Offset(0f, consumedY) else Offset.Zero
             }
 
             override fun onPostScroll(
@@ -340,7 +341,8 @@ fun OneUICollapsingScaffold(
                         if (abs(rawOverscrollPx) < 0.5f && abs(rubberBandAnim.value) > 0.5f) {
                             rawOverscrollPx = inverseIosRubberBand(rubberBandAnim.value, rubberDimensionPx)
                         }
-                        rawOverscrollPx = (rawOverscrollPx + remaining).coerceIn(-rubberDimensionPx * 4f, rubberDimensionPx * 4f)
+                        rawOverscrollPx = (rawOverscrollPx + remaining)
+                            .coerceIn(-rubberDimensionPx * 2.5f, rubberDimensionPx * 2.5f)
                         isRubberDragging = true
                         wasDraggedIntoRubber = true
                         dragRubberPx = iosRubberBand(rawOverscrollPx, rubberDimensionPx)
@@ -348,7 +350,7 @@ fun OneUICollapsingScaffold(
                     }
                     return Offset(0f, used)
                 }
-                // 2. Rubber-banding estilo iOS ao puxar além do topo ou da base
+                // 2. Rubber-banding estilo iOS ao puxar além do topo ou da base (com limite curto)
                 if (source == NestedScrollSource.Drag && abs(delta) > 0.2f) {
                     val atTopPullDown = delta > 0f && collapseOffsetPx <= 0.5f
                     val atBottomPullUp = delta < 0f && collapseOffsetPx >= maxExpandPx - 0.5f
@@ -358,7 +360,8 @@ fun OneUICollapsingScaffold(
                         if (abs(rawOverscrollPx) < 0.5f && abs(rubberBandAnim.value) > 0.5f) {
                             rawOverscrollPx = inverseIosRubberBand(rubberBandAnim.value, rubberDimensionPx)
                         }
-                        rawOverscrollPx = (rawOverscrollPx + delta).coerceIn(-rubberDimensionPx * 4f, rubberDimensionPx * 4f)
+                        rawOverscrollPx = (rawOverscrollPx + delta)
+                            .coerceIn(-rubberDimensionPx * 2.5f, rubberDimensionPx * 2.5f)
                         isRubberDragging = true
                         wasDraggedIntoRubber = true
                         dragRubberPx = iosRubberBand(rawOverscrollPx, rubberDimensionPx)
@@ -424,6 +427,7 @@ fun OneUICollapsingScaffold(
                     var totalDx = 0f
                     var totalDy = 0f
                     var engaged = false
+                    var touchedRubber = false
                     try {
                         do {
                             val event = awaitPointerEvent(pass = PointerEventPass.Final)
@@ -438,19 +442,59 @@ fun OneUICollapsingScaffold(
                                         engaged = true
                                     }
                                     if (engaged && delta.y != 0f) {
-                                        val prev = collapseOffsetPx
-                                        collapseOffsetPx = (collapseOffsetPx - delta.y).coerceIn(0f, maxExpandPx)
-                                        val unused = delta.y + (collapseOffsetPx - prev)
-                                        if (abs(unused) > 0.2f) {
-                                            rubberJob?.cancel()
-                                            releasedInPreFling = false
-                                            if (abs(rawOverscrollPx) < 0.5f && abs(rubberBandAnim.value) > 0.5f) {
-                                                rawOverscrollPx = inverseIosRubberBand(rubberBandAnim.value, rubberDimensionPx)
+                                        var remY = delta.y
+                                        // 1. Se estava esticado (rubber), recolhe primeiro antes de colapsar/expandir
+                                        val curRb = if (isRubberDragging) dragRubberPx else rubberBandAnim.value
+                                        if (abs(rawOverscrollPx) > 0.5f || abs(curRb) > 0.5f) {
+                                            val active = if (abs(rawOverscrollPx) > 0.5f) {
+                                                rawOverscrollPx
+                                            } else {
+                                                inverseIosRubberBand(curRb, rubberDimensionPx).also {
+                                                    rawOverscrollPx = it
+                                                }
                                             }
-                                            rawOverscrollPx = (rawOverscrollPx + unused)
-                                                .coerceIn(-rubberDimensionPx * 4f, rubberDimensionPx * 4f)
-                                            isRubberDragging = true
-                                            dragRubberPx = iosRubberBand(rawOverscrollPx, rubberDimensionPx)
+                                            if ((active > 0f && remY < 0f) || (active < 0f && remY > 0f)) {
+                                                rubberJob?.cancel()
+                                                releasedInPreFling = false
+                                                touchedRubber = true
+                                                val nextRaw = if (active > 0f) {
+                                                    (active + remY).coerceAtLeast(0f)
+                                                } else {
+                                                    (active + remY).coerceAtMost(0f)
+                                                }
+                                                val used = nextRaw - active
+                                                rawOverscrollPx = nextRaw
+                                                remY -= used
+                                                if (abs(nextRaw) <= 0.5f) {
+                                                    rawOverscrollPx = 0f
+                                                    isRubberDragging = false
+                                                    dragRubberPx = 0f
+                                                    if (abs(rubberBandAnim.value) > 0.01f) {
+                                                        scope.launch { rubberBandAnim.snapTo(0f) }
+                                                    }
+                                                } else {
+                                                    isRubberDragging = true
+                                                    dragRubberPx = iosRubberBand(nextRaw, rubberDimensionPx)
+                                                }
+                                            }
+                                        }
+                                        // 2. Aplica delta restante no colapso/expansão e, se sobrar, estica com limite curto
+                                        if (abs(remY) > 0.05f) {
+                                            val prev = collapseOffsetPx
+                                            collapseOffsetPx = (collapseOffsetPx - remY).coerceIn(0f, maxExpandPx)
+                                            val unused = remY + (collapseOffsetPx - prev)
+                                            if (abs(unused) > 0.2f) {
+                                                rubberJob?.cancel()
+                                                releasedInPreFling = false
+                                                touchedRubber = true
+                                                if (abs(rawOverscrollPx) < 0.5f && abs(rubberBandAnim.value) > 0.5f) {
+                                                    rawOverscrollPx = inverseIosRubberBand(rubberBandAnim.value, rubberDimensionPx)
+                                                }
+                                                rawOverscrollPx = (rawOverscrollPx + unused)
+                                                    .coerceIn(-rubberDimensionPx * 2.5f, rubberDimensionPx * 2.5f)
+                                                isRubberDragging = true
+                                                dragRubberPx = iosRubberBand(rawOverscrollPx, rubberDimensionPx)
+                                            }
                                         }
                                     }
                                 } else {
@@ -461,7 +505,7 @@ fun OneUICollapsingScaffold(
                             }
                         } while (event.changes.any { it.pressed })
                     } finally {
-                        if (engaged) {
+                        if (engaged || touchedRubber) {
                             releaseRubberBand()
                         }
                     }
@@ -475,7 +519,7 @@ fun OneUICollapsingScaffold(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(expandedHeightDp)
-                        .clipToBounds()
+                        .then(if (collapseFraction > 0.01f) Modifier.clipToBounds() else Modifier)
                         .padding(horizontal = 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -492,7 +536,7 @@ fun OneUICollapsingScaffold(
                                 val extraScale = (rb / rubberDimensionPx).coerceIn(0f, 0.08f) * 0.55f
                                 scaleX = titleScale + extraScale
                                 scaleY = titleScale + extraScale
-                                translationY = if (rb > 0f) rb * 0.42f else 0f
+                                translationY = if (rb > 0f) rb * 0.35f else 0f
                             }
                     ) {
                         Text(
